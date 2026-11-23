@@ -90,8 +90,11 @@ func main() {
 		Devices:   audio.Devices,
 		Providers: provider.Discover,
 		Test: func(ctx context.Context, cfg config.Config, onText func(string), onLevel func(float64)) error {
+			if cfg.DuckVolume == "on" {
+				defer audio.Duck()()
+			}
 			return recognize(ctx, cfg, 0, func(ctx context.Context, send func([]byte) error, ready func()) error {
-				return audio.Capture(ctx, cfg.Microphone, func(pcm []byte) error {
+				return audio.Capture(ctx, cfg.Microphone, cfg.EchoCancel != "off", func(pcm []byte) error {
 					onLevel(audio.Level(pcm))
 					return send(pcm)
 				}, ready)

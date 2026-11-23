@@ -268,10 +268,10 @@ func computeSettingsLayout() {
 		colGap   = 16
 		rightX   = marginX + leftW + colGap
 		rightW   = settingsW - marginX - rightX
-		rowH     = 44
+		rowH     = 38
 		titleH   = 20
 		titleGap = 4
-		cardGap  = 14
+		cardGap  = 10
 	)
 
 	cards = cards[:0]
@@ -298,11 +298,11 @@ func computeSettingsLayout() {
 			ry := cardTop + float32(j)*rowH
 			rows[idx].rowRect = rectF{marginX, ry, marginX + leftW, ry + rowH}
 			if rows[idx].toggle {
-				rows[idx].box = rectF{marginX + leftW - 96, ry + 6, marginX + leftW - 14, ry + rowH - 6}
+				rows[idx].box = rectF{marginX + leftW - 96, ry + 5, marginX + leftW - 14, ry + rowH - 5}
 			} else if form[idx].number {
-				rows[idx].box = rectF{marginX + 132, ry + 7, marginX + 132 + 76, ry + rowH - 7}
+				rows[idx].box = rectF{marginX + 132, ry + 5, marginX + 132 + 76, ry + rowH - 5}
 			} else {
-				rows[idx].box = rectF{marginX + 132, ry + 7, marginX + leftW - 14, ry + rowH - 7}
+				rows[idx].box = rectF{marginX + 132, ry + 5, marginX + leftW - 14, ry + rowH - 5}
 			}
 		}
 		y = cardBottom + cardGap
@@ -315,8 +315,8 @@ func computeSettingsLayout() {
 		cards[n-1].rect.B += rowH
 		cfgRowRect = rectF{marginX, ry, marginX + leftW, ry + rowH}
 		const dirBtnW, gap = 88, 6
-		cfgDirRect = rectF{marginX + leftW - 14 - dirBtnW, ry + 7, marginX + leftW - 14, ry + rowH - 7}
-		cfgLocRect = rectF{marginX + 132, ry + 7, cfgDirRect.L - gap, ry + rowH - 7}
+		cfgDirRect = rectF{marginX + leftW - 14 - dirBtnW, ry + 5, marginX + leftW - 14, ry + rowH - 5}
+		cfgLocRect = rectF{marginX + 132, ry + 5, cfgDirRect.L - gap, ry + rowH - 5}
 		leftBottom = cards[n-1].rect.B
 	}
 

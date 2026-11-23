@@ -114,6 +114,18 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 			set:     func(c *config.Config, v string) { c.Microphone = v },
 		},
 		field{
+			label:   "回声消除",
+			choices: []config.Choice{{Name: "开启"}, {Value: "off", Name: "关闭"}},
+			get:     func(c *config.Config) string { return c.EchoCancel },
+			set:     func(c *config.Config, v string) { c.EchoCancel = v },
+		},
+		field{
+			label:   "压低音量",
+			choices: []config.Choice{{Name: "关闭"}, {Value: "on", Name: "开启"}},
+			get:     func(c *config.Config) string { return c.DuckVolume },
+			set:     func(c *config.Config, v string) { c.DuckVolume = v },
+		},
+		field{
 			label: "上屏方式", choices: session.Typings,
 			get: func(c *config.Config) string { return c.Typing },
 			set: func(c *config.Config, v string) { c.Typing = v },

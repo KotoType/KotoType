@@ -136,13 +136,16 @@ func (c *Controller) run(ctx, listening context.Context, target desktop.Target) 
 		case <-ctx.Done():
 		}
 	}()
+	if cfg.DuckVolume == "on" {
+		defer audio.Duck()()
+	}
 	endPause, _ := time.ParseDuration(cfg.AutoStop)
 	writer := typist{target: target, confirmed: cfg.Typing == TypingConfirmed, punctuation: cfg.Punctuation}
 	var typeErr error
 	err := c.Recognize(ctx, cfg, endPause, func(_ context.Context, send func([]byte) error, ready func()) error {
 		// Capture follows listening, not ctx: ending it alone lets the
 		// recognizer fetch the final result.
-		return audio.Capture(listening, cfg.Microphone, func(pcm []byte) error {
+		return audio.Capture(listening, cfg.Microphone, cfg.EchoCancel != "off", func(pcm []byte) error {
 			level := audio.Level(pcm)
 			publish(func(s *State) { s.Level = level })
 			return send(pcm)

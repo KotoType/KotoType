@@ -30,6 +30,8 @@ var ErrExists = errors.New("目标位置已存在配置文件")
 // a setting also lists its choices.
 type Config struct {
 	Microphone      string                       `json:"microphone,omitempty"`       // Device ID; empty is the system default.
+	EchoCancel      string                       `json:"echo_cancel,omitempty"`      // "" enables Windows AEC, "off" disables it.
+	DuckVolume      string                       `json:"duck_volume,omitempty"`      // "on" lowers system volume while dictating.
 	Provider        string                       `json:"provider,omitempty"`         // Active ASR provider ID; empty picks first available.
 	ProviderOptions map[string]map[string]string `json:"provider_options,omitempty"` // Per-provider option values.
 	Typing          string                       `json:"typing,omitempty"`           // session.Typings

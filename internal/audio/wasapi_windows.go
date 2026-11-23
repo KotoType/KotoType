@@ -113,10 +113,22 @@ func Devices() ([]Device, error) {
 	return list, err
 }
 
-// Capture records from deviceID (empty or missing → system default) until ctx ends.
-func Capture(ctx context.Context, deviceID string, send func([]byte) error, ready func()) error {
+// Capture records from deviceID (empty or missing → system default) until ctx
+// ends. When echoCancel is true, Windows Voice Capture DSP (AEC) is attempted
+// first and transparently falls back to plain WASAPI if unavailable.
+func Capture(ctx context.Context, deviceID string, echoCancel bool, send func([]byte) error, ready func()) error {
 	return pump(ctx, send, func(ctx context.Context, chunks chan<- []byte) error {
 		return withEnumerator(func(e *winapi.Object) error {
+			if echoCancel {
+				started := false
+				err := recordAEC(ctx, e, deviceID, chunks, func() {
+					started = true
+					ready()
+				})
+				if started || err == nil {
+					return err
+				}
+			}
 			return record(ctx, e, deviceID, chunks, ready)
 		})
 	})
