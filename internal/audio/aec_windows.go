@@ -158,14 +158,20 @@ func aecBufGetBufferAndLength(this, ppBuf, pcb uintptr) uintptr {
 	return 0
 }
 
-// findDeviceIndex returns the active capture endpoint index matching deviceID,
-// or -1 to let Voice Capture DSP pick the default microphone.
-func findDeviceIndex(e *winapi.Object, deviceID string) int32 {
+// findEndpointIndex returns the active endpoint index for flow (eCapture or
+// eRender) matching deviceID, or the system default eConsole endpoint when
+// deviceID is empty.
+func findEndpointIndex(e *winapi.Object, flow uintptr, deviceID string) int32 {
 	if deviceID == "" {
-		return -1
+		var def *winapi.Object
+		if winapi.Failed(e.Call(enumDefault, flow, eConsole, uintptr(unsafe.Pointer(&def)))) || def == nil {
+			return -1
+		}
+		deviceID, _ = deviceInfo(def)
+		def.Release()
 	}
 	var coll *winapi.Object
-	if winapi.Failed(e.Call(enumEndpoints, eCapture, deviceActive, uintptr(unsafe.Pointer(&coll)))) || coll == nil {
+	if winapi.Failed(e.Call(enumEndpoints, flow, deviceActive, uintptr(unsafe.Pointer(&coll)))) || coll == nil {
 		return -1
 	}
 	defer coll.Release()
@@ -244,9 +250,13 @@ func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks ch
 	if err := setPropI4(store, 3, 11, -1); err != nil { // MFPKEY_WMAAECMA_DMO_SOURCE_MODE (VT_BOOL, VARIANT_TRUE)
 		return err
 	}
-	if micIdx := findDeviceIndex(e, deviceID); micIdx >= 0 {
-		// Low 16 bits = capture device index, high 16 bits = -1 (default render device).
-		packed := int32((uint32(0xffff) << 16) | (uint32(micIdx) & 0xffff))
+	// Bind explicitly to the selected mic and the default eConsole render device;
+	// otherwise Voice Capture DSP defaults to the eCommunications speaker, which
+	// can differ from the active playback speaker.
+	micIdx := findEndpointIndex(e, eCapture, deviceID)
+	spkIdx := findEndpointIndex(e, eRender, "")
+	if micIdx >= 0 || spkIdx >= 0 {
+		packed := int32((uint32(spkIdx&0xffff) << 16) | uint32(micIdx&0xffff))
 		_ = setPropI4(store, 4, 3, packed) // MFPKEY_WMAAECMA_DEVICE_INDEXES
 	}
 	// ASR-friendly feature tuning: keep linear AEC with 256 ms tail and light
