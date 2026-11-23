@@ -65,6 +65,13 @@ func Create(clsid, iid *windows.GUID) (*Object, error) {
 	return o, nil
 }
 
+// FreeMem releases a buffer allocated with CoTaskMemAlloc.
+func FreeMem(p uintptr) {
+	if p != 0 {
+		coTaskMemFree.Call(p)
+	}
+}
+
 // TakeString converts and frees a CoTaskMemAlloc'ed UTF-16 string.
 func TakeString(p *uint16) string {
 	defer coTaskMemFree.Call(uintptr(unsafe.Pointer(p)))

@@ -46,6 +46,7 @@ const (
 	dmoFreeResources     = 19 // IMediaObject::FreeStreamingResources
 	dmoProcessOutput     = 22 // IMediaObject::ProcessOutput
 	dmoOutputDataPending = 0x01000000
+	clientGetMixFormat   = 8 // IAudioClient::GetMixFormat
 )
 
 type dmoMediaType struct {
@@ -184,10 +185,46 @@ func findDeviceIndex(e *winapi.Object, deviceID string) int32 {
 	return -1
 }
 
+// keepRenderActive opens a silent shared-mode render stream on the default
+// speaker endpoint so the WASAPI loopback reference clock used internally by
+// Voice Capture DSP stays active even when no other app is playing audio.
+func keepRenderActive(e *winapi.Object) func() {
+	var dev *winapi.Object
+	if winapi.Failed(e.Call(enumDefault, eRender, eConsole, uintptr(unsafe.Pointer(&dev)))) || dev == nil {
+		return func() {}
+	}
+	var client *winapi.Object
+	if winapi.Failed(dev.Call(devActivate, uintptr(unsafe.Pointer(&iidAudioClient)), 0x17, 0, uintptr(unsafe.Pointer(&client)))) || client == nil {
+		dev.Release()
+		return func() {}
+	}
+	var mixFmt uintptr
+	if winapi.Failed(client.Call(clientGetMixFormat, uintptr(unsafe.Pointer(&mixFmt)))) || mixFmt == 0 {
+		client.Release()
+		dev.Release()
+		return func() {}
+	}
+	hr := client.Call(clientInit, 0, 0, 1_000_000, 0, mixFmt, 0)
+	winapi.FreeMem(mixFmt)
+	if winapi.Failed(hr) || winapi.Failed(client.Call(clientStart)) {
+		client.Release()
+		dev.Release()
+		return func() {}
+	}
+	return func() {
+		client.Call(clientStop)
+		client.Release()
+		dev.Release()
+	}
+}
+
 // recordAEC captures 16 kHz mono 16-bit PCM through Windows Voice Capture DSP
 // with Acoustic Echo Cancellation enabled. Returns an error before calling
 // ready() if AEC cannot be initialized so the caller can fall back to plain WASAPI.
 func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks chan<- []byte, ready func()) error {
+	stopSilent := keepRenderActive(e)
+	defer stopSilent()
+
 	dmo, err := winapi.Create(&clsidWMAudioAEC, &iidMediaObject)
 	if err != nil {
 		return err
@@ -211,6 +248,18 @@ func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks ch
 		// Low 16 bits = capture device index, high 16 bits = -1 (default render device).
 		packed := int32((uint32(0xffff) << 16) | (uint32(micIdx) & 0xffff))
 		_ = setPropI4(store, 4, 3, packed) // MFPKEY_WMAAECMA_DEVICE_INDEXES
+	}
+	// ASR-friendly feature tuning: keep linear AEC with 256 ms tail and light
+	// residual suppression, but disable telephony features that clip words or
+	// distort speech (NS, AGC, VAD, center clipping, comfort noise fill).
+	if setPropI4(store, 5, 11, -1) == nil { // MFPKEY_WMAAECMA_FEATURE_MODE = TRUE
+		_ = setPropI4(store, 7, 3, 256) // MFPKEY_WMAAECMA_FEATR_ECHO_LENGTH = 256 ms
+		_ = setPropI4(store, 8, 3, 0)   // MFPKEY_WMAAECMA_FEATR_NS = off
+		_ = setPropI4(store, 9, 11, 0)  // MFPKEY_WMAAECMA_FEATR_AGC = off
+		_ = setPropI4(store, 10, 3, 1)  // MFPKEY_WMAAECMA_FEATR_AES = 1 pass (gentle)
+		_ = setPropI4(store, 11, 3, 0)  // MFPKEY_WMAAECMA_FEATR_VAD = off
+		_ = setPropI4(store, 12, 11, 0) // MFPKEY_WMAAECMA_FEATR_CENTER_CLIP = off
+		_ = setPropI4(store, 13, 11, 0) // MFPKEY_WMAAECMA_FEATR_NOISE_FILL = off
 	}
 
 	format := waveFormat{Tag: 1, Channels: 1, SamplesPerSec: 16000, BytesPerSec: 32000, BlockAlign: 2, Bits: 16}
