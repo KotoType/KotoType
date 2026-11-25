@@ -265,7 +265,11 @@ func placeBar(s session.State) {
 	getDpiForMonitor.Call(monitor, 0, uintptr(unsafe.Pointer(&dpi)), uintptr(unsafe.Pointer(&dpiY))) // MDT_EFFECTIVE_DPI
 	setBarDPI(int(max(dpi, 96)))
 	bw, bh := barSize()
-	w, h, gap := px(bw), px(bh), px(12)
+	gapDIP := 12
+	if barMini() {
+		gapDIP = 4
+	}
+	w, h, gap := px(bw), px(bh), px(gapDIP)
 	work := workArea(monitor)
 	x, y := (work.Left+work.Right-w)/2, work.Bottom-h-px(48)
 	if s.Placed {
