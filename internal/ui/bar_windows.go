@@ -20,7 +20,7 @@ import (
 
 const (
 	barDefaultW, barDefaultH = 380, 50 // Default compact size at 96 DPI.
-	barMiniSize              = 24      // Compact circular size for mini microphone-only style.
+	barMiniSize              = 26      // 24 DIP circle + 1 DIP margin on each side for smooth antialiasing.
 	barMinW, barMaxW         = 190, 900
 	barMinH, barMaxH         = 48, 360
 	barResizeGrip            = 6 // Edge hit margin in DIPs.
@@ -151,25 +151,26 @@ func closeBar() {
 	hideBar()
 }
 
-// applyBarShape clips the mini bar to a circle and restores the DWM rounded
-// frame for the default bar.
+// applyBarShape switches between per-pixel alpha glass composition (for the
+// antialiased circular mini indicator) and the Windows 11 rounded DWM frame.
 func applyBarShape() {
 	if barWnd == 0 {
 		return
 	}
 	if barMini() {
-		noRound := int32(1) // DWMWCP_DONOTROUND
+		noRound := int32(1)            // DWMWCP_DONOTROUND
+		noBorder := uint32(0xfffffffe) // DWMWA_COLOR_NONE
 		dwmSetAttribute.Call(barWnd, 33, uintptr(unsafe.Pointer(&noRound)), 4)
-		sz := uintptr(px(barMiniSize))
-		if rgn, _, _ := createEllipticRgn.Call(0, 0, sz+1, sz+1); rgn != 0 {
-			if ok, _, _ := setWindowRgn.Call(barWnd, rgn, 1); ok == 0 {
-				deleteObject.Call(rgn)
-			}
-		}
+		dwmSetAttribute.Call(barWnd, 34, uintptr(unsafe.Pointer(&noBorder)), 4)
+		margins := [4]int32{-1, -1, -1, -1}
+		dwmExtendFrame.Call(barWnd, uintptr(unsafe.Pointer(&margins)))
 		return
 	}
-	setWindowRgn.Call(barWnd, 0, 1)
-	round := int32(2) // DWMWCP_ROUND: Windows 11 rounded corners, border and shadow.
+	margins := [4]int32{0, 0, 0, 0}
+	dwmExtendFrame.Call(barWnd, uintptr(unsafe.Pointer(&margins)))
+	defaultBorder := uint32(0xffffffff) // DWMWA_COLOR_DEFAULT
+	round := int32(2)                   // DWMWCP_ROUND: Windows 11 rounded corners, border and shadow.
+	dwmSetAttribute.Call(barWnd, 34, uintptr(unsafe.Pointer(&defaultBorder)), 4)
 	dwmSetAttribute.Call(barWnd, 33, uintptr(unsafe.Pointer(&round)), 4)
 }
 
@@ -394,11 +395,11 @@ func paintBar() {
 	if !c.begin() {
 		return
 	}
-	c.clear(th.flyout)
 	listening := barState.Phase == session.Listening
 	if barMini() {
-		r := float32(barMiniSize) / 2
-		box := rectF{0, 0, float32(barMiniSize), float32(barMiniSize)}
+		c.clear(rgba{})
+		box := rectF{1, 1, float32(barMiniSize - 1), float32(barMiniSize - 1)}
+		r := box.width() / 2
 		bg, fg := th.flyout, th.text
 		switch {
 		case listening:
@@ -432,6 +433,7 @@ func paintBar() {
 		c.end()
 		return
 	}
+	c.clear(th.flyout)
 	hotkey := desktop.HotkeyName(cfg.Hotkey)
 	mic, glyph, status := th.control, th.text, barState.Message
 	mc := barMicCenter()
