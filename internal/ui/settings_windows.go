@@ -463,6 +463,7 @@ func hotkeyRecorded() {
 
 func changed() {
 	refreshEnabled()
+	syncBarStyle()
 	opts.OnChange(cfg)
 	tray(1) // NIM_MODIFY
 	invalidateRect.Call(barWnd, 0, 0)

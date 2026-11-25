@@ -20,6 +20,7 @@ import (
 
 const (
 	barDefaultW, barDefaultH = 380, 50 // Default compact size at 96 DPI.
+	barMiniSize              = 46      // Compact square size for mini microphone-only style.
 	barMinW, barMaxW         = 190, 900
 	barMinH, barMaxH         = 48, 360
 	barResizeGrip            = 6 // Edge hit margin in DIPs.
@@ -73,7 +74,21 @@ func clampBarSize(w, h int) (int, int) {
 	return max(barMinW, min(w, barMaxW)), max(barMinH, min(h, barMaxH))
 }
 
-func barMicCenter() image.Point { return image.Pt(25, barCurH/2) }
+func barMini() bool { return cfg.BarStyle == "mini" }
+
+func barSize() (int, int) {
+	if barMini() {
+		return barMiniSize, barMiniSize
+	}
+	return barCurW, barCurH
+}
+
+func barMicCenter() image.Point {
+	if barMini() {
+		return image.Pt(barMiniSize/2, barMiniSize/2)
+	}
+	return image.Pt(25, barCurH/2)
+}
 
 func barButtonBoxes() (closeR, settingsR image.Rectangle) {
 	top := (barCurH - 24) / 2
@@ -143,10 +158,25 @@ func setBarDPI(dpi int) {
 	}
 	barDPI = dpi
 	barCanvas.setDPI(dpi)
-	setWindowPos.Call(barWnd, 0, 0, 0, uintptr(px(barCurW)), uintptr(px(barCurH)), 0x2|0x4|0x10) // NOMOVE | NOZORDER | NOACTIVATE
+	w, h := barSize()
+	setWindowPos.Call(barWnd, 0, 0, 0, uintptr(px(w)), uintptr(px(h)), 0x2|0x4|0x10) // NOMOVE | NOZORDER | NOACTIVATE
+}
+
+func syncBarStyle() {
+	if barWnd == 0 {
+		return
+	}
+	if barMini() && barResizeEdge != 0 {
+		finishBarResize(true)
+	}
+	w, h := barSize()
+	setWindowPos.Call(barWnd, 0, 0, 0, uintptr(px(w)), uintptr(px(h)), 0x2|0x4|0x10) // NOMOVE | NOZORDER | NOACTIVATE
 }
 
 func barEdge(xPx, yPx int32) int {
+	if barMini() {
+		return 0
+	}
 	x, y := int(xPx)*96/barDPI, int(yPx)*96/barDPI
 	edge := 0
 	if x < barResizeGrip {
@@ -180,10 +210,14 @@ func barCursorID(edge int) uintptr {
 func barHit(x, y int32) int {
 	p := image.Pt(int(x)*96/barDPI, int(y)*96/barDPI)
 	d := p.Sub(barMicCenter())
+	if d.X*d.X+d.Y*d.Y <= 19*19 {
+		return hitMic
+	}
+	if barMini() {
+		return hitNone
+	}
 	closeBox, settingsBox := barButtonBoxes()
 	switch {
-	case d.X*d.X+d.Y*d.Y <= 19*19:
-		return hitMic
 	case p.In(settingsBox):
 		return hitSettings
 	case p.In(closeBox):
@@ -205,7 +239,8 @@ func placeBar(s session.State) {
 	var dpi, dpiY uint32
 	getDpiForMonitor.Call(monitor, 0, uintptr(unsafe.Pointer(&dpi)), uintptr(unsafe.Pointer(&dpiY))) // MDT_EFFECTIVE_DPI
 	setBarDPI(int(max(dpi, 96)))
-	w, h, gap := px(barCurW), px(barCurH), px(12)
+	bw, bh := barSize()
+	w, h, gap := px(bw), px(bh), px(12)
 	work := workArea(monitor)
 	x, y := (work.Left+work.Right-w)/2, work.Bottom-h-px(48)
 	if s.Placed {
@@ -350,9 +385,13 @@ func paintBar() {
 		}
 		breath := float32(0.5 - 0.5*math.Cos(phase*2*math.Pi))
 		wave := float32(phase - math.Floor(phase))
-		// Smooth expanding ripple + gentle breathing halo (stays within 50 DIP height).
-		c.circle(float32(mc.X), float32(mc.Y), 17+wave*7.5, th.accent.alpha((1-wave)*0.24))
-		c.circle(float32(mc.X), float32(mc.Y), 17+breath*4.5, th.accent.alpha(0.08+breath*0.18))
+		// Smooth expanding ripple + gentle breathing halo.
+		waveMax, breathMax := float32(7.5), float32(4.5)
+		if barMini() {
+			waveMax, breathMax = 5.5, 3.5
+		}
+		c.circle(float32(mc.X), float32(mc.Y), 17+wave*waveMax, th.accent.alpha((1-wave)*0.24))
+		c.circle(float32(mc.X), float32(mc.Y), 17+breath*breathMax, th.accent.alpha(0.08+breath*0.18))
 		mic, glyph = th.accent.alpha(0.84+breath*0.16), th.onAccent
 		status = "聆听中 · 按任意键停止"
 	case session.Finishing:
@@ -389,6 +428,10 @@ func paintBar() {
 		c.stroke(micBox.inset(0.5), 16.5, 1, border)
 	}
 	c.text("\ue720", micBox, textFont{size: 14.5, icon: true, align: 2, middle: true}, glyph) // Microphone
+	if barMini() {
+		c.end()
+		return
+	}
 
 	closeBox, settingsBox := barButtonBoxes()
 	for _, b := range []struct {

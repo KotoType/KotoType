@@ -146,6 +146,12 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 			set: func(c *config.Config, v string) { c.HideDelay = v },
 		},
 		field{
+			label:   "提示窗口",
+			choices: []config.Choice{{Name: "默认"}, {Value: "mini", Name: "迷你"}},
+			get:     func(c *config.Config) string { return c.BarStyle },
+			set:     func(c *config.Config, v string) { c.BarStyle = v },
+		},
+		field{
 			section: "常规", label: "快捷键", hotkey: true,
 			get: func(c *config.Config) string { return c.Hotkey },
 			set: func(c *config.Config, v string) { c.Hotkey = v },

@@ -38,6 +38,7 @@ type Config struct {
 	Punctuation     string                       `json:"punctuation,omitempty"`      // session.Punctuations
 	AutoStop        string                       `json:"auto_stop,omitempty"`        // session.AutoStops
 	HideDelay       string                       `json:"hide_delay,omitempty"`       // Seconds before hiding the bar after dictation; "" defaults to 3, "0" hides immediately.
+	BarStyle        string                       `json:"bar_style,omitempty"`        // "" is the default bar, "mini" shows only a compact microphone icon.
 	Hotkey          string                       `json:"hotkey,omitempty"`           // e.g. "ctrl+alt+space"; see desktop.SetHotkey
 	Sound           string                       `json:"sound,omitempty"`            // "" plays chimes, "off" is silent.
 	Autostart       string                       `json:"autostart,omitempty"`        // "on" launches at sign-in.
