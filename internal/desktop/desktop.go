@@ -1,18 +1,13 @@
+//go:build windows
+
 // Package desktop locks onto the focused text field of another application,
 // types text into it and owns the global start/stop hotkey.
-//
-// Every platform implements Start, SetHotkey, CaptureHotkey, Acquire,
-// SetAutostart and Close
-// in a build-tagged file.
 package desktop
 
 import (
-	"errors"
 	"image"
 	"strings"
 )
-
-var ErrUnsupported = errors.New("当前平台尚未实现外部输入框写入")
 
 // Target is one external text field locked for a dictation session. It ends
 // (Done closes) as soon as focus, the foreground window or the keyboard says

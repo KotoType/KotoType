@@ -5,6 +5,7 @@ import (
 	"image"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -26,7 +27,7 @@ var (
 	iidIAccessible    = windows.GUID{Data1: 0x618736e0, Data2: 0x3c3d, Data3: 0x11cf, Data4: [8]byte{0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 )
 
-// target is a text field reached through the XVoice text service, which
+// target is a text field reached through the KotoType text service, which
 // edits it as a composition on the application's UI thread.
 type target struct {
 	window      uintptr
@@ -49,7 +50,7 @@ var (
 	finished   sync.WaitGroup
 	mu         sync.Mutex
 	active     *target
-	hookThread uint32
+	hookThread atomic.Uint32
 )
 
 func current() *target {
@@ -73,21 +74,34 @@ func stopIf(t *target, reason string) {
 
 func stopActive(reason string) { stopIf(current(), reason) }
 
-// do runs f on the worker and waits for it.
+// do runs f on the worker and waits for it; returns immediately if the worker
+// has already stopped.
 func do(f func()) {
+	mu.Lock()
+	q := quit
+	mu.Unlock()
+	if q == nil {
+		return
+	}
 	done := make(chan struct{})
-	jobs <- func() {
+	select {
+	case jobs <- func() {
 		defer close(done)
 		f()
+	}:
+		<-done
+	case <-q:
 	}
-	<-done
 }
 
 // Start runs the worker and the global keyboard hook. onHotkey runs on its own
 // goroutine after the hotkey chord is fully released.
 func Start(hotkey string, onHotkey func()) error {
 	SetHotkey(hotkey)
-	quit = make(chan struct{})
+	q := make(chan struct{})
+	mu.Lock()
+	quit = q
+	mu.Unlock()
 	ready := make(chan error, 1)
 	finished.Add(2)
 	go func() {
@@ -103,7 +117,7 @@ func Start(hotkey string, onHotkey func()) error {
 		var tick <-chan time.Time
 		for {
 			select {
-			case <-quit:
+			case <-q:
 				stopActive("已退出")
 				return
 			case job := <-jobs:
@@ -136,7 +150,8 @@ func Start(hotkey string, onHotkey func()) error {
 		defer finished.Done()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		hookThread = windows.GetCurrentThreadId()
+		hookThread.Store(windows.GetCurrentThreadId())
+		defer hookThread.Store(0)
 		runHooks(onHotkey, ready)
 	}()
 	err := <-ready
@@ -147,15 +162,18 @@ func Start(hotkey string, onHotkey func()) error {
 }
 
 func Close() {
-	if quit == nil {
+	mu.Lock()
+	q := quit
+	quit = nil
+	mu.Unlock()
+	if q == nil {
 		return
 	}
-	close(quit)
-	if hookThread != 0 {
-		postThreadMessage.Call(uintptr(hookThread), 0x12, 0, 0) // WM_QUIT
+	close(q)
+	if tid := hookThread.Load(); tid != 0 {
+		postThreadMessage.Call(uintptr(tid), 0x12, 0, 0) // WM_QUIT
 	}
 	finished.Wait()
-	quit = nil
 }
 
 // stillFocused reports whether t's window is in front and the text service

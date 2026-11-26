@@ -199,6 +199,28 @@ func sendMask(c uint32) {
 	sendInput.Call(2, uintptr(unsafe.Pointer(&input[0])), unsafe.Sizeof(input[0]))
 }
 
+func isChordModifier(vk, c uint32) bool {
+	switch vk {
+	case vkCtrl:
+		return c&chordCtrl != 0
+	case vkAlt:
+		return c&chordAlt != 0
+	case vkShift:
+		return c&chordShift != 0
+	case vkLWin, vkRWin:
+		return c&chordWin != 0
+	}
+	return false
+}
+
+func matchesChord(vk, c uint32, pressed *[256]bool) bool {
+	return vk == c&0xff &&
+		pressed[vkCtrl] == (c&chordCtrl != 0) &&
+		pressed[vkAlt] == (c&chordAlt != 0) &&
+		pressed[vkShift] == (c&chordShift != 0) &&
+		(pressed[vkLWin] || pressed[vkRWin]) == (c&chordWin != 0)
+}
+
 var keyboardCallback = syscall.NewCallback(func(code, message uintptr, event *keyboardEvent) uintptr {
 	if int32(code) < 0 || event.Extra == maskTag {
 		return next(code, message, event)
@@ -241,20 +263,24 @@ var keyboardCallback = syscall.NewCallback(func(code, message uintptr, event *ke
 		}
 		return 1
 	}
-	if t := current(); t != nil {
-		stopIf(t, "检测到键盘输入")
-		interrupted = true
-	}
 	c := chord.Load()
-	if vk == c&0xff &&
-		held[vkCtrl] == (c&chordCtrl != 0) && held[vkAlt] == (c&chordAlt != 0) &&
-		held[vkShift] == (c&chordShift != 0) && (held[vkLWin] || held[vkRWin]) == (c&chordWin != 0) {
-		if !wasHeld {
-			pendingStart = !interrupted
+	if matchesChord(vk, c, &held) {
+		if !wasHeld && !interrupted {
 			sendMask(c)
+			if current() != nil {
+				// Stop microphone immediately so Toggle() finishes gracefully in Finishing state.
+				interrupted = true
+				go onHotkeyFunc()
+			} else {
+				pendingStart = true
+			}
 		}
 		swallowed = vk
 		return 1
+	}
+	if t := current(); t != nil && !isChordModifier(vk, c) {
+		stopIf(t, "检测到键盘输入")
+		interrupted = true
 	}
 	if vk != vkCtrl && vk != vkAlt && vk != vkShift && vk != vkLWin && vk != vkRWin {
 		pendingStart = false
@@ -313,8 +339,8 @@ const (
 
 // update asks the hook thread to reconcile; any thread may call it.
 func update() {
-	if hookThread != 0 {
-		postThreadMessage.Call(uintptr(hookThread), wmUpdate, 0, 0)
+	if tid := hookThread.Load(); tid != 0 {
+		postThreadMessage.Call(uintptr(tid), wmUpdate, 0, 0)
 	}
 }
 
