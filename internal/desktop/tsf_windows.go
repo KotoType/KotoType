@@ -10,7 +10,7 @@ import (
 	"github.com/KotoType/KotoType/internal/tip"
 )
 
-// The XVoice text service (tip/xvoice_tip.cpp) is a TSF speech TIP that TSF
+// The KotoType text service (tip/kototype_tip.cpp) is a TSF speech TIP that TSF
 // loads into applications next to the keyboard IME. On every thread that gets
 // a text focus it keeps a message-only window; commands sent to that window
 // run on the application's UI thread, where the service edits the field as a
@@ -22,14 +22,16 @@ var (
 	tipClass           = windows.StringToUTF16Ptr(tip.WindowClass)
 )
 
-// Commands of the text service window, see tip/xvoice_tip.cpp.
+// Commands of the text service window, see tip/kototype_tip.cpp.
 const (
 	tipQuery   = 1 // -> generation<<2 | state (1 editable, 2 not writable, 0 no text focus)
 	tipCompose = 2 // show text as the composition
 	tipCommit  = 3 // replace the composition with text, if any, and end it
 	tipCaret   = 4 // read selection (1) or view (2) screen rect into service cache
-	tipCaretLT = 5 // packed int16 left | top<<16
-	tipCaretRB = 6 // packed int16 right | bottom<<16
+	tipCaretL  = 5 // full int32 left
+	tipCaretT  = 6 // full int32 top
+	tipCaretR  = 7 // full int32 right
+	tipCaretB  = 8 // full int32 bottom
 )
 
 type guiThreadInfo struct {
@@ -72,18 +74,18 @@ func findTip(window uintptr) uintptr {
 
 // tipSend delivers a command and returns its answer; ok is false when the
 // application did not answer in time.
-func tipSend(tip, command uintptr, text string) (answer uintptr, ok bool) {
+func tipSend(tipWnd, command uintptr, text string) (answer uintptr, ok bool) {
 	chars := utf16.Encode([]rune(text))
 	data := struct {
 		Command uintptr
 		Size    uint32
 		Text    unsafe.Pointer
-	}{Command: command, Size: uint32(len(chars) * 2)}
+	}{Command: tip.CmdMagic | command, Size: uint32(len(chars) * 2)}
 	if len(chars) > 0 {
 		data.Text = unsafe.Pointer(&chars[0])
 	}
 	// WM_COPYDATA; SMTO_BLOCK | SMTO_ABORTIFHUNG
-	r, _, _ := sendMessageTimeout.Call(tip, 0x4a, 0, uintptr(unsafe.Pointer(&data)), 0x1|0x2, 500, uintptr(unsafe.Pointer(&answer)))
+	r, _, _ := sendMessageTimeout.Call(tipWnd, 0x4a, 0, uintptr(unsafe.Pointer(&data)), 0x1|0x2, 500, uintptr(unsafe.Pointer(&answer)))
 	return answer, r != 0
 }
 
@@ -94,12 +96,14 @@ func tipCaretRect(service uintptr) (rect image.Rectangle, exact bool, ok bool) {
 	if !sent || kind == 0 {
 		return image.Rectangle{}, false, false
 	}
-	lt, ok1 := tipSend(service, tipCaretLT, "")
-	rb, ok2 := tipSend(service, tipCaretRB, "")
-	if !ok1 || !ok2 {
+	l, ok1 := tipSend(service, tipCaretL, "")
+	t, ok2 := tipSend(service, tipCaretT, "")
+	r, ok3 := tipSend(service, tipCaretR, "")
+	b, ok4 := tipSend(service, tipCaretB, "")
+	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return image.Rectangle{}, false, false
 	}
-	l, t := int(int16(uint16(lt))), int(int16(uint16(lt>>16)))
-	r, b := int(int16(uint16(rb))), int(int16(uint16(rb>>16)))
-	return image.Rect(l, t, max(r, l+1), max(b, t+1)), kind == 1, true
+	left, top := int(int32(l)), int(int32(t))
+	right, bottom := int(int32(r)), int(int32(b))
+	return image.Rect(left, top, max(right, left+1), max(bottom, top+1)), kind == 1, true
 }

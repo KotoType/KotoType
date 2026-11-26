@@ -1,28 +1,28 @@
-// XVoice text service: a TSF speech-category TIP that TSF activates next to
-// whatever keyboard IME is in use. It does nothing until xvoice.exe talks to
+// KotoType text service: a TSF speech-category TIP that TSF activates next to
+// whatever keyboard IME is in use. It does nothing until kototype.exe talks to
 // it: for each thread that gets a text focus it creates a message-only window
-// ("XVoiceTipWindow", window text = protocol version) that accepts
+// (KT_WINDOW_CLASS, window text = protocol version) that accepts authenticated
 // WM_COPYDATA commands on that UI thread.
 //
 // It runs inside every GUI process for as long as they live, so it is kept to
-// the bare mechanism: all policy is in xvoice.exe, nothing here blocks, every
+// the bare mechanism: all policy is in kototype.exe, nothing here blocks, every
 // edit is queued asynchronously, and there is no C runtime (no per-process
 // runtime start-up, heap or thread storage; memory comes from the process
 // heap). Old copies stay loaded in long-running processes after an update, so
-// the protocol only ever grows.
+// each build uses a deterministic source-derived CLSID and window class.
 //
-// Protocol 1 (COPYDATASTRUCT.dwData, lpData = UTF-16 text without terminator):
-//   QUERY    -> (generation << 2) | state; state 1 editable, 2 not writable
-//               (read-only, or the application disabled keyboard input as it
-//               does for passwords), 0 when the thread has no text focus.
-//               generation changes whenever the focus moves or someone else
-//               ends our composition.
-//   COMPOSE  -> show text as the composition, starting one if needed.
-//   COMMIT   -> replace the composition with text (if any) and end it.
-//   CARET    -> read screen rect of selection (returns 1) or view (returns 2),
-//               or 0 if unavailable; cached for CARET_LT / CARET_RB.
-//   CARET_LT -> packed int16 (left | top<<16) from the last CARET call.
-//   CARET_RB -> packed int16 (right | bottom<<16) from the last CARET call.
+// Protocol 3 (COPYDATASTRUCT.dwData = KT_CMD_MAGIC | command, lpData = UTF-16
+// text without terminator):
+//   QUERY   -> (generation << 2) | state; state 1 editable, 2 not writable
+//              (read-only, or the application disabled keyboard input as it
+//              does for passwords), 0 when the thread has no text focus.
+//              generation changes whenever the focus moves or someone else
+//              ends our composition.
+//   COMPOSE -> show text as the composition, starting one if needed.
+//   COMMIT  -> replace the composition with text (if any) and end it.
+//   CARET   -> read screen rect of selection (returns 1) or view (returns 2),
+//              or 0 if unavailable; cached for CARET_L/T/R/B.
+//   CARET_L/T/R/B -> full 32-bit LONG screen coordinates from the last CARET call.
 // COMPOSE and COMMIT return 1 when the edit was queued.
 //
 // WM_COPYDATA from lower-integrity processes stays blocked (UIPI): letting it
@@ -39,16 +39,24 @@ const CLSID CLSID_KotoTypeTip = KT_CLSID_INIT;
 const GUID PROFILE_KotoTypeTip = KT_PROFILE_INIT;
 const wchar_t DESCRIPTION[] = L"KotoType";
 const wchar_t WINDOW_CLASS[] = KT_WINDOW_CLASS;
-const wchar_t PROTOCOL[] = L"2";
+const wchar_t PROTOCOL[] = L"3";
 const DWORD MAX_TEXT_BYTES = 1 << 20; // kototype.exe sends one dictation at most.
-const LANGID LANGUAGES[] = {0x0804, 0x0409}; // zh-CN, en-US
+const LANGID LANGUAGES[] = {
+    0x0804, // zh-CN
+    0x0404, // zh-TW
+    0x0C04, // zh-HK
+    0x1004, // zh-SG
+    0x0409, // en-US
+    0x0411, // ja-JP
+    0x0412, // ko-KR
+};
 // Addresses, not copies: copying the extern GUIDs would need a run-time
 // initializer, and there is no C runtime to run it.
 const GUID *const CATEGORIES[] = {&GUID_TFCAT_TIP_SPEECH, &GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, &GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT};
 const wchar_t CLSID_KEY[] = L"Software\\Classes\\CLSID\\" KT_CLSID_STR;
 const wchar_t TIP_KEY[] = L"Software\\Microsoft\\CTF\\TIP\\" KT_CLSID_STR;
 
-enum Command : ULONG_PTR { QUERY = 1, COMPOSE = 2, COMMIT = 3, CARET = 4, CARET_LT = 5, CARET_RB = 6 };
+enum Command : ULONG_PTR { QUERY = 1, COMPOSE = 2, COMMIT = 3, CARET = 4, CARET_L = 5, CARET_T = 6, CARET_R = 7, CARET_B = 8 };
 
 HINSTANCE dllInstance;
 
@@ -72,6 +80,7 @@ public:
     EditSession(TextService *service, ITfContext *context, Command command, wchar_t *text, LONG length);
     ~EditSession();
     STDMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_ITfEditSession) {
             *ppv = static_cast<ITfEditSession *>(this);
             AddRef();
@@ -103,6 +112,7 @@ public:
     CaretSession(TextService *service, ITfContext *context);
     ~CaretSession();
     STDMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_ITfEditSession) {
             *ppv = static_cast<ITfEditSession *>(this);
             AddRef();
@@ -133,6 +143,7 @@ public:
     }
 
     STDMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_ITfTextInputProcessor || riid == IID_ITfTextInputProcessorEx) {
             *ppv = static_cast<ITfTextInputProcessorEx *>(this);
         } else if (riid == IID_ITfThreadMgrEventSink) {
@@ -346,12 +357,10 @@ private:
     }
 
     LRESULT Handle(ULONG_PTR command, const wchar_t *text, LONG length) {
-        if (command == CARET_LT) {
-            return (LRESULT)((DWORD)(USHORT)(SHORT)caretRect.left | ((DWORD)(USHORT)(SHORT)caretRect.top << 16));
-        }
-        if (command == CARET_RB) {
-            return (LRESULT)((DWORD)(USHORT)(SHORT)caretRect.right | ((DWORD)(USHORT)(SHORT)caretRect.bottom << 16));
-        }
+        if (command == CARET_L) return (LRESULT)caretRect.left;
+        if (command == CARET_T) return (LRESULT)caretRect.top;
+        if (command == CARET_R) return (LRESULT)caretRect.right;
+        if (command == CARET_B) return (LRESULT)caretRect.bottom;
         ITfContext *context = FocusedContext();
         if (!context) return 0;
         LRESULT answer = 0;
@@ -371,12 +380,12 @@ private:
                 session->Release();
             }
             answer = caretKind;
-        } else if (command == COMPOSE || command == COMMIT) {
+        } else if ((command == COMPOSE || command == COMMIT) && length >= 0) {
             // The text belongs to the sender; the queued edit keeps a copy.
-            wchar_t *copy = length ? (wchar_t *)HeapAlloc(GetProcessHeap(), 0, length * sizeof(wchar_t)) : nullptr;
+            wchar_t *copy = length ? (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)length * sizeof(wchar_t)) : nullptr;
             EditSession *session = (copy || !length) ? Create<EditSession>(this, context, (Command)command, copy, length) : nullptr;
             if (session) {
-                if (copy) CopyMemory(copy, text, length * sizeof(wchar_t));
+                if (copy) CopyMemory(copy, text, (SIZE_T)length * sizeof(wchar_t));
                 HRESULT result = S_OK;
                 // Always queued: never edit inside a message another process waits on.
                 answer = SUCCEEDED(context->RequestEditSession(client, session, TF_ES_ASYNC | TF_ES_READWRITE, &result)) ? 1 : 0;
@@ -393,11 +402,14 @@ private:
         if (message == WM_COPYDATA) {
             auto *service = (TextService *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
             auto *data = (const COPYDATASTRUCT *)lParam;
-            if (!service || !data || data->cbData > MAX_TEXT_BYTES) return 0;
+            if (!service || !data || data->cbData > MAX_TEXT_BYTES || (data->cbData & 1) != 0) return 0;
+            if (data->cbData > 0 && !data->lpData) return 0;
+            if ((data->dwData & ~(ULONG_PTR)0xffu) != (ULONG_PTR)KT_CMD_MAGIC) return 0;
             LONG length = data->lpData ? (LONG)(data->cbData / sizeof(wchar_t)) : 0;
-            return service->Handle(data->dwData, (const wchar_t *)data->lpData, length);
+            return service->Handle(data->dwData & 0xffu, (const wchar_t *)data->lpData, length);
         }
         if (message == WM_CLOSE) {
+            if (wParam != (WPARAM)KT_CLOSE_MAGIC) return 0;
             if (auto *service = (TextService *)GetWindowLongPtrW(hwnd, GWLP_USERDATA)) {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 service->Deactivate();
@@ -442,6 +454,7 @@ STDMETHODIMP CaretSession::DoEditSession(TfEditCookie ec) {
 class Factory final : public IClassFactory {
 public:
     STDMETHODIMP QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IClassFactory) {
             *ppv = static_cast<IClassFactory *>(this);
             AddRef();
@@ -457,6 +470,7 @@ public:
         return r;
     }
     STDMETHODIMP CreateInstance(IUnknown *outer, REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
         *ppv = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
         TextService *service = Create<TextService>();
@@ -511,6 +525,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
 }
 
 STDAPI DllGetClassObject(REFCLSID clsid, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
     *ppv = nullptr;
     if (clsid != CLSID_KotoTypeTip) return CLASS_E_CLASSNOTAVAILABLE;
     Factory *factory = Create<Factory>();

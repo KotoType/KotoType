@@ -1,4 +1,6 @@
-// Package tip installs the XVoice text service (tip/xvoice_tip.cpp), the TSF
+//go:build windows && amd64
+
+// Package tip installs the KotoType text service (tip/kototype_tip.cpp), the TSF
 // component through which text reaches fields as a composition. Its DLLs are
 // built into the executable; installing writes them to a directory named
 // after their content and registers them machine-wide, which needs elevation.
@@ -9,7 +11,7 @@
 // The old file stays mapped, inert, until those processes exit.
 package tip
 
-// Command-line arguments that make xvoice.exe install or uninstall the
+// Command-line arguments that make kototype.exe install or uninstall the
 // service and exit; the settings window runs them elevated.
 const (
 	InstallArg   = "--tip-install"

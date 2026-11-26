@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && amd64
 
 package tip
 
@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	stateKey   = `SOFTWARE\KotoType`
-	clsidValue = "TipCLSID"
+	stateKey        = `SOFTWARE\KotoType`
+	clsidValue      = "TipCLSID"
+	closeMagicValue = "TipCloseMagic"
 )
 
 var (
@@ -95,7 +96,20 @@ func countWindows(className string) int {
 // Installed reports whether any copy of the text service is currently registered.
 func Installed() bool { return installedCLSID() != "" }
 
-func closeTipWindows(className string) {
+func installedCloseMagic() uintptr {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, stateKey, registry.QUERY_VALUE|registry.WOW64_64KEY)
+	if err != nil {
+		return 0
+	}
+	defer key.Close()
+	v, _, err := key.GetIntegerValue(closeMagicValue)
+	if err != nil {
+		return 0
+	}
+	return uintptr(v)
+}
+
+func closeTipWindows(className string, token uintptr) {
 	if className == "" {
 		return
 	}
@@ -106,7 +120,7 @@ func closeTipWindows(className string) {
 		if window == 0 {
 			return
 		}
-		postMessageW.Call(window, 0x0010, 0, 0) // WM_CLOSE
+		postMessageW.Call(window, 0x0010, token, 0) // WM_CLOSE
 	}
 }
 
@@ -174,6 +188,7 @@ func saveInstalledCLSID(clsid string) {
 	if clsid == "" {
 		if key, err := registry.OpenKey(registry.LOCAL_MACHINE, stateKey, registry.SET_VALUE|registry.WOW64_64KEY); err == nil {
 			key.DeleteValue(clsidValue)
+			key.DeleteValue(closeMagicValue)
 			key.Close()
 		}
 		registry.DeleteKey(registry.LOCAL_MACHINE, stateKey)
@@ -181,6 +196,7 @@ func saveInstalledCLSID(clsid string) {
 	}
 	if key, _, err := registry.CreateKey(registry.LOCAL_MACHINE, stateKey, registry.SET_VALUE|registry.WOW64_64KEY); err == nil {
 		key.SetStringValue(clsidValue, clsid)
+		key.SetQWordValue(closeMagicValue, uint64(closeMagic))
 		key.Close()
 	}
 }
@@ -202,7 +218,11 @@ func Install() error {
 		}
 		if oldPaths[0] != "" || oldPaths[1] != "" {
 			regsvr(oldPaths, true)
-			closeTipWindows(windowClassForCLSID(oldCLSID))
+			token := installedCloseMagic()
+			if strings.EqualFold(oldCLSID, currentCLSID) {
+				token = closeMagic
+			}
+			closeTipWindows(windowClassForCLSID(oldCLSID), token)
 			// Let TSF notify running threads to deactivate the previous service.
 			time.Sleep(time.Second)
 		}
@@ -218,6 +238,7 @@ func Install() error {
 // Uninstall unregisters the active service and removes every installed copy.
 func Uninstall() error {
 	oldCLSID := installedCLSID()
+	oldToken := installedCloseMagic()
 	paths := [2]string{registered(oldCLSID, registry.WOW64_64KEY), registered(oldCLSID, registry.WOW64_32KEY)}
 	_, missing64 := os.Stat(paths[0])
 	_, missing32 := os.Stat(paths[1])
@@ -239,9 +260,9 @@ func Uninstall() error {
 	if err := regsvr(paths, true); err != nil {
 		return err
 	}
-	closeTipWindows(WindowClass)
+	closeTipWindows(WindowClass, closeMagic)
 	if oldClass := windowClassForCLSID(oldCLSID); oldClass != WindowClass {
-		closeTipWindows(oldClass)
+		closeTipWindows(oldClass, oldToken)
 	}
 	saveInstalledCLSID("")
 	removeOthers("")

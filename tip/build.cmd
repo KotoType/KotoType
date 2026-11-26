@@ -12,7 +12,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File gen_id.ps1 || exit /b 1
 for %%a in (x64 x86) do (
 	if not exist obj\%%a mkdir obj\%%a
 	rem /Brepro: the same source gives the same bytes, so the installed version only changes with the code.
-	rem No C runtime (/Zl /NODEFAULTLIB, no /GS, exceptions or RTTI): DllMain is the entry point.
-	cmd /c ""%VS%\VC\Auxiliary\Build\vcvarsall.bat" %%a >nul && cl /nologo /Brepro /O1 /W4 /GS- /GR- /EHs-c- /Zl /utf-8 /DUNICODE /D_UNICODE /LD /Foobj\%%a\ kototype_tip.cpp /link /Brepro /NODEFAULTLIB /ENTRY:DllMain /DEF:kototype_tip.def /IMPLIB:obj\%%a\kototype_tip.lib kernel32.lib ole32.lib oleaut32.lib uuid.lib user32.lib advapi32.lib /OUT:obj\%%a\kototype_tip.dll" || exit /b 1
+	rem No C runtime (/Zl /NODEFAULTLIB, no /GS, exceptions or RTTI): DllMain is the entry point;
+	rem /DYNAMICBASE /NXCOMPAT keep ASLR and DEP enabled on both x64 and x86.
+	cmd /c ""%VS%\VC\Auxiliary\Build\vcvarsall.bat" %%a >nul && cl /nologo /Brepro /O1 /W4 /GS- /GR- /EHs-c- /Zl /utf-8 /DUNICODE /D_UNICODE /LD /Foobj\%%a\ kototype_tip.cpp /link /Brepro /DYNAMICBASE /NXCOMPAT /NODEFAULTLIB /ENTRY:DllMain /DEF:kototype_tip.def /IMPLIB:obj\%%a\kototype_tip.lib kernel32.lib ole32.lib oleaut32.lib uuid.lib user32.lib advapi32.lib /OUT:obj\%%a\kototype_tip.dll" || exit /b 1
 	copy /y obj\%%a\kototype_tip.dll ..\internal\tip\kototype_tip_%%a.dll >nul || exit /b 1
 )
