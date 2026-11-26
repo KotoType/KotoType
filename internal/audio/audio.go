@@ -6,7 +6,9 @@ package audio
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"math"
+	"time"
 )
 
 type Device struct {
@@ -61,6 +63,37 @@ func pump(ctx context.Context, send func([]byte) error, record func(ctx context.
 			if err := send(chunk); err != nil {
 				return err
 			}
+		}
+	}
+}
+
+// streamChunks polls drain every 40 ms, packs PCM bytes into fixed 40 ms
+// (1280-byte) chunks, and delivers them without blocking the capture thread.
+func streamChunks(ctx context.Context, chunks chan<- []byte, drain func(pending []byte) ([]byte, error)) error {
+	const chunkSize = 1280 // 40 ms of 16 kHz mono 16-bit PCM
+	pending := make([]byte, 0, chunkSize*2)
+	// Reading once per chunk is enough with a 500 ms buffer. An event-driven
+	// stream would not wake less: shared mode signals every 10 ms period.
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+		var err error
+		pending, err = drain(pending)
+		if err != nil {
+			return err
+		}
+		for len(pending) >= chunkSize {
+			select {
+			case chunks <- append([]byte(nil), pending[:chunkSize]...):
+			default:
+				return errors.New("音频发送积压，已停止以避免丢失语音")
+			}
+			pending = append(pending[:0], pending[chunkSize:]...)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"image"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,6 +242,168 @@ func TestControllerAbortAndFocusLost(t *testing.T) {
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for silence exit")
+		}
+	})
+}
+
+func TestControllerStartDoesNotHoldMutexDuringAcquireOrWait(t *testing.T) {
+	t.Run("StopToggleAndConcurrentStartDuringSlowAcquire", func(t *testing.T) {
+		target1 := newMockTarget()
+		target2 := newMockTarget()
+		acquireEntered := make(chan struct{})
+		releaseAcquire := make(chan struct{})
+		var acquireCalls atomic.Int32
+		var recognizeCalls atomic.Int32
+		secondIdle := make(chan State, 1)
+
+		ctrl := &Controller{
+			Acquire: func() (desktop.Target, error) {
+				if acquireCalls.Add(1) == 1 {
+					close(acquireEntered)
+					<-releaseAcquire
+					return target1, nil
+				}
+				return target2, nil
+			},
+			Config: func() config.Config { return config.Config{} },
+			OnState: func(s State) {
+				if s.Phase == Idle {
+					select {
+					case secondIdle <- s:
+					default:
+					}
+				}
+			},
+			Recognize: func(_ context.Context, _ config.Config, _ time.Duration, _ provider.Recorder, _ func(string, int), ready func()) error {
+				recognizeCalls.Add(1)
+				ready()
+				return nil
+			},
+		}
+
+		startDone := make(chan struct{})
+		go func() {
+			defer close(startDone)
+			ctrl.Start()
+		}()
+
+		select {
+		case <-acquireEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Acquire to start")
+		}
+
+		// Concurrent Start, Toggle, and Stop must return immediately without waiting on Acquire.
+		nonBlocking := make(chan struct{})
+		go func() {
+			defer close(nonBlocking)
+			ctrl.Start()
+			ctrl.Toggle()
+			ctrl.Stop()
+		}()
+		select {
+		case <-nonBlocking:
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("Start/Toggle/Stop blocked while Acquire was in flight")
+		}
+
+		close(releaseAcquire)
+		select {
+		case <-startDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for aborted Start to return")
+		}
+
+		if got := acquireCalls.Load(); got != 1 {
+			t.Fatalf("Acquire called %d times, want 1", got)
+		}
+		if got := recognizeCalls.Load(); got != 0 {
+			t.Fatalf("Recognize called %d times after Stop during Acquire, want 0", got)
+		}
+		target1.mu.Lock()
+		released := target1.released
+		target1.mu.Unlock()
+		if !released {
+			t.Fatal("target acquired before Stop was not released")
+		}
+
+		// Controller must remain usable for a subsequent Start.
+		ctrl.Start()
+		select {
+		case end := <-secondIdle:
+			if end.Message != "听写完成" {
+				t.Fatalf("second session message = %q, want 听写完成", end.Message)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for subsequent Start to finish")
+		}
+		if got := recognizeCalls.Load(); got != 1 {
+			t.Fatalf("Recognize called %d times after second Start, want 1", got)
+		}
+	})
+
+	t.Run("WaitingForPreviousFinishDoesNotDeadlockStop", func(t *testing.T) {
+		idleEntered := make(chan struct{})
+		releaseIdle := make(chan struct{})
+		var idleOnce sync.Once
+		var acquireCalls atomic.Int32
+
+		ctrl := &Controller{
+			Acquire: func() (desktop.Target, error) {
+				acquireCalls.Add(1)
+				return newMockTarget(), nil
+			},
+			Config: func() config.Config { return config.Config{} },
+			OnState: func(s State) {
+				if s.Phase == Idle {
+					idleOnce.Do(func() {
+						close(idleEntered)
+						<-releaseIdle
+					})
+				}
+			},
+			Recognize: func(_ context.Context, _ config.Config, _ time.Duration, _ provider.Recorder, _ func(string, int), ready func()) error {
+				ready()
+				return nil
+			},
+		}
+
+		ctrl.Start()
+		select {
+		case <-idleEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first session Idle callback")
+		}
+
+		// First session has cleared c.abort but has not closed done yet.
+		// Start() now blocks on <-prev; Stop() must not block on c.mu.
+		start2Done := make(chan struct{})
+		go func() {
+			defer close(start2Done)
+			ctrl.Start()
+		}()
+
+		// Give Start() a moment to enter <-prev, then verify Stop() returns promptly.
+		time.Sleep(20 * time.Millisecond)
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			ctrl.Stop()
+		}()
+		select {
+		case <-stopDone:
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("Stop blocked while Start waited on previous session finish")
+		}
+
+		close(releaseIdle)
+		select {
+		case <-start2Done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for second Start to exit")
+		}
+		if got := acquireCalls.Load(); got != 1 {
+			t.Fatalf("Acquire called %d times, want 1 (aborted before second Acquire)", got)
 		}
 	})
 }

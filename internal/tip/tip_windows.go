@@ -222,9 +222,13 @@ func Install() error {
 			if strings.EqualFold(oldCLSID, currentCLSID) {
 				token = closeMagic
 			}
-			closeTipWindows(windowClassForCLSID(oldCLSID), token)
-			// Let TSF notify running threads to deactivate the previous service.
-			time.Sleep(time.Second)
+			oldClass := windowClassForCLSID(oldCLSID)
+			closeTipWindows(oldClass, token)
+			// Wait for running threads to close previous TIP windows.
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			for countWindows(oldClass) > 0 && time.Now().Before(deadline) {
+				time.Sleep(50 * time.Millisecond)
+			}
 		}
 	}
 	if err := regsvr(paths, false); err != nil {

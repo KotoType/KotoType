@@ -3,11 +3,9 @@ package audio
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -357,39 +355,21 @@ func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks ch
 	defer dmo.Call(dmoFreeResources)
 
 	ready()
-	const chunkSize = 1280 // 40 ms
-	pending := make([]byte, 0, chunkSize*2)
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
+	return streamChunks(ctx, chunks, func(pending []byte) ([]byte, error) {
 		for {
 			buf.length = 0
 			out := dmoOutputBuffer{Buffer: unsafe.Pointer(buf)}
 			var status uint32
 			hr := dmo.Call(dmoProcessOutput, 0, 1, uintptr(unsafe.Pointer(&out)), uintptr(unsafe.Pointer(&status)))
 			if winapi.Failed(hr) {
-				return errors.New("回声消除采集中断")
+				return pending, errors.New("回声消除采集中断")
 			}
 			if buf.length > 0 {
 				pending = append(pending, unsafe.Slice((*byte)(buf.dataPtr), buf.length)...)
 			}
 			if out.Status&dmoOutputDataPending == 0 {
-				break
+				return pending, nil
 			}
 		}
-		for len(pending) >= chunkSize {
-			select {
-			case chunks <- append([]byte(nil), pending[:chunkSize]...):
-			default:
-				return fmt.Errorf("音频发送积压，已停止以避免丢失语音")
-			}
-			pending = append(pending[:0], pending[chunkSize:]...)
-		}
-	}
+	})
 }

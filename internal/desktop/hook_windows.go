@@ -348,16 +348,19 @@ func update() {
 var (
 	module          uintptr
 	keyboard        uintptr // The low-level hook while installed.
+	foreground      uintptr // The foreground WinEventHook while dictating.
 	reinstallTimer  uintptr
 	registeredChord uint32
 	registered      bool // Windows accepted registeredChord as a hotkey.
 )
 
-// reconcile registers the current hotkey and installs the keyboard hook
-// exactly while it is needed.
+// reconcile registers the current hotkey and installs the keyboard and
+// foreground hooks strictly while they are needed.
 func reconcile() {
 	if c := chord.Load(); c != registeredChord {
-		unregisterHotKey.Call(0, 1)
+		if registered {
+			unregisterHotKey.Call(0, 1)
+		}
 		var modifiers uintptr = 0x4000 // MOD_NOREPEAT
 		for _, m := range [...]struct {
 			bit uint32
@@ -370,7 +373,16 @@ func reconcile() {
 		r, _, _ := registerHotKey.Call(0, 1, modifiers, uintptr(c&0xff))
 		registered, registeredChord = r != 0, c
 	}
-	needed := !registered || pendingStart || interrupted || current() != nil || capture.Load() != nil
+	dictating := current() != nil
+	switch {
+	case dictating && foreground == 0:
+		// EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT
+		foreground, _, _ = setWinEvent.Call(3, 3, 0, foregroundCallback, 0, 0, 0)
+	case !dictating && foreground != 0:
+		unhookWinEvent.Call(foreground)
+		foreground = 0
+	}
+	needed := !registered || pendingStart || interrupted || dictating || capture.Load() != nil
 	switch {
 	case needed && keyboard == 0:
 		keyboard, _, _ = setWindowsHook.Call(13, keyboardCallback, module, 0) // WH_KEYBOARD_LL
@@ -385,11 +397,18 @@ func reconcile() {
 		// Windows silently removes a low-level hook whose callback once
 		// failed to answer in time (a stalled machine, a resume from sleep).
 		// Reinstalling every minute bounds how long it can be dead.
-		reinstallTimer, _, _ = setTimer.Call(0, 0, 60_000, 0)
-	case !needed && keyboard != 0:
-		unhookWindows.Call(keyboard)
-		killTimer.Call(0, reinstallTimer)
-		keyboard, reinstallTimer = 0, 0
+		if reinstallTimer == 0 {
+			reinstallTimer, _, _ = setTimer.Call(0, 0, 60_000, 0)
+		}
+	case !needed && (keyboard != 0 || reinstallTimer != 0):
+		if keyboard != 0 {
+			unhookWindows.Call(keyboard)
+			keyboard = 0
+		}
+		if reinstallTimer != 0 {
+			killTimer.Call(0, reinstallTimer)
+			reinstallTimer = 0
+		}
 	}
 }
 
@@ -410,29 +429,40 @@ func hotkeyPressed() {
 	}
 }
 
-// runHooks registers the hotkey and the foreground hook and pumps messages
-// until WM_QUIT.
+// runHooks registers the hotkey, verifies foreground hook capability, and pumps
+// messages until WM_QUIT.
 func runHooks(onHotkey func(), ready chan<- error) {
 	onHotkeyFunc = onHotkey
 	module, _, _ = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetModuleHandleW").Call(0)
-	// EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT
-	foreground, _, foregroundErr := setWinEvent.Call(3, 3, 0, foregroundCallback, 0, 0, 0)
+	// Probe EVENT_SYSTEM_FOREGROUND capability once, then unhook immediately so
+	// idle KotoType has zero WinEventHooks; reconcile installs it while dictating.
+	probe, _, foregroundErr := setWinEvent.Call(3, 3, 0, foregroundCallback, 0, 0, 0)
+	if probe == 0 {
+		ready <- fmt.Errorf("安装窗口切换钩子失败：%v", foregroundErr)
+		return
+	}
+	unhookWinEvent.Call(probe)
 	reconcile()
 	defer func() {
 		if keyboard != 0 {
 			unhookWindows.Call(keyboard)
 			keyboard = 0
 		}
-		unregisterHotKey.Call(0, 1)
-		registeredChord = 0
+		if reinstallTimer != 0 {
+			killTimer.Call(0, reinstallTimer)
+			reinstallTimer = 0
+		}
+		if registered {
+			unregisterHotKey.Call(0, 1)
+		}
+		registered, registeredChord = false, 0
 		if foreground != 0 {
 			unhookWinEvent.Call(foreground)
+			foreground = 0
 		}
+		held = [256]bool{}
+		pendingStart, interrupted, swallowed = false, false, 0
 	}()
-	if foreground == 0 {
-		ready <- fmt.Errorf("安装窗口切换钩子失败：%v", foregroundErr)
-		return
-	}
 	if !registered && keyboard == 0 {
 		ready <- errors.New("快捷键注册失败，也无法安装键盘钩子")
 		return
@@ -453,6 +483,16 @@ func runHooks(onHotkey func(), ready chan<- error) {
 		case wmUpdate:
 			reconcile()
 		case wmTimer:
+			if (pendingStart || interrupted) && !anyHeld(0) {
+				pendingStart = false
+				interrupted = false
+				swallowed = 0
+				reconcile()
+			}
+			if !registered && current() == nil && !pendingStart && !interrupted && capture.Load() == nil {
+				registeredChord = 0
+				reconcile()
+			}
 			if keyboard == 0 {
 				break
 			}

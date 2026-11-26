@@ -9,12 +9,17 @@ import (
 
 func TestFormat(t *testing.T) {
 	const chinese = "早上好，今天的日程安排是什么？帮我订一张票。"
+	const chineseMarks = "他说：“《三体》和〈示例〉（注释）【重点】‘引号’……很好——真的！”"
 	const english = " Good morning. It costs 3.5 dollars, right?"
 	for _, c := range []struct{ text, punctuation, want string }{
 		{chinese, PunctuationKeep, chinese},
 		{chinese, PunctuationNoFinal, "早上好，今天的日程安排是什么帮我订一张票"},
 		{chinese, PunctuationNone, "早上好今天的日程安排是什么帮我订一张票"},
 		{chinese, PunctuationSpace, "早上好 今天的日程安排是什么 帮我订一张票"},
+		{chineseMarks, PunctuationKeep, chineseMarks},
+		{chineseMarks, PunctuationNoFinal, "他说：“《三体》和〈示例〉（注释）【重点】‘引号’……很好——真的”"},
+		{chineseMarks, PunctuationNone, "他说三体和示例注释重点引号很好真的"},
+		{chineseMarks, PunctuationSpace, "他说 三体 和 示例 注释 重点 引号 很好 真的"},
 		{english, PunctuationKeep, "Good morning. It costs 3.5 dollars, right?"},
 		{english, PunctuationNoFinal, "Good morning It costs 3.5 dollars, right"},
 		{english, PunctuationNone, "Good morning It costs 3.5 dollars right"},

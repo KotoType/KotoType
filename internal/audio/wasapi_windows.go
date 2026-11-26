@@ -3,10 +3,8 @@ package audio
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"sync/atomic"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -41,6 +39,7 @@ const (
 	devActivate     = 3 // IMMDevice::Activate
 	devProperties   = 4 // ::OpenPropertyStore
 	devID           = 5 // ::GetId
+	devGetState     = 6 // ::GetState
 	propGetValue    = 5 // IPropertyStore::GetValue
 	clientInit      = 3 // IAudioClient::Initialize
 	clientStart     = 10
@@ -51,7 +50,13 @@ const (
 	captureNextSize = 5
 )
 
-const eCapture, eConsole, deviceActive = 1, 0, 1
+const (
+	eCapture             = 1
+	eConsole             = 0
+	deviceActive         = 1
+	errDeviceInvalidated = 0x88890004 // AUDCLNT_E_DEVICE_INVALIDATED
+	errDeviceInUse       = 0x88890008 // AUDCLNT_E_DEVICE_IN_USE
+)
 
 func withEnumerator(f func(e *winapi.Object) error) error {
 	runtime.LockOSThread()
@@ -150,33 +155,58 @@ type waveFormat struct {
 }
 
 func record(ctx context.Context, e *winapi.Object, deviceID string, chunks chan<- []byte, ready func()) error {
-	var d *winapi.Object
-	if deviceID != "" {
-		id, _ := windows.UTF16PtrFromString(deviceID)
-		if winapi.Failed(e.Call(enumGetDevice, uintptr(unsafe.Pointer(id)), uintptr(unsafe.Pointer(&d)))) {
-			d = nil // Unplugged: fall back to the default device.
+	format := waveFormat{Tag: 1, Channels: 1, SamplesPerSec: 16000, BytesPerSec: 32000, BlockAlign: 2, Bits: 16}
+	var d, client *winapi.Object
+	for {
+		custom := false
+		if deviceID != "" {
+			if id, err := windows.UTF16PtrFromString(deviceID); err == nil {
+				if winapi.Failed(e.Call(enumGetDevice, uintptr(unsafe.Pointer(id)), uintptr(unsafe.Pointer(&d)))) {
+					d = nil // Unplugged: fall back to the default device.
+				} else if d != nil {
+					var state uint32
+					if winapi.Failed(d.Call(devGetState, uintptr(unsafe.Pointer(&state)))) || state != deviceActive {
+						d.Release()
+						d = nil
+					} else {
+						custom = true
+					}
+				}
+			}
 		}
-	}
-	if d == nil {
-		if hr := e.Call(enumDefault, eCapture, eConsole, uintptr(unsafe.Pointer(&d))); winapi.Failed(hr) || d == nil {
-			return errors.New("没有可用的麦克风")
+		if d == nil {
+			if hr := e.Call(enumDefault, eCapture, eConsole, uintptr(unsafe.Pointer(&d))); winapi.Failed(hr) || d == nil {
+				return errors.New("没有可用的麦克风")
+			}
 		}
+		if hr := d.Call(devActivate, uintptr(unsafe.Pointer(&iidAudioClient)), 1|4, 0, uintptr(unsafe.Pointer(&client))); winapi.Failed(hr) || client == nil {
+			d.Release()
+			d = nil
+			if custom && uint32(hr) == errDeviceInvalidated {
+				deviceID = ""
+				continue
+			}
+			return winapi.HRError("打开麦克风", hr)
+		}
+		// AUTOCONVERTPCM | SRC_DEFAULT_QUALITY lets shared mode resample the mix
+		// format to 16 kHz mono for us. Buffer: 500 ms in 100 ns units.
+		if hr := client.Call(clientInit, 0, 0x80000000|0x08000000, 5_000_000, 0, uintptr(unsafe.Pointer(&format)), 0); winapi.Failed(hr) {
+			client.Release()
+			d.Release()
+			client, d = nil, nil
+			if custom && uint32(hr) == errDeviceInvalidated {
+				deviceID = ""
+				continue
+			}
+			if uint32(hr) == errDeviceInUse {
+				return errors.New("麦克风被其他程序独占")
+			}
+			return winapi.HRError("初始化麦克风", hr)
+		}
+		break
 	}
 	defer d.Release()
-	var client *winapi.Object
-	if hr := d.Call(devActivate, uintptr(unsafe.Pointer(&iidAudioClient)), 1|4, 0, uintptr(unsafe.Pointer(&client))); winapi.Failed(hr) {
-		return winapi.HRError("打开麦克风", hr)
-	}
 	defer client.Release()
-	format := waveFormat{Tag: 1, Channels: 1, SamplesPerSec: 16000, BytesPerSec: 32000, BlockAlign: 2, Bits: 16}
-	// AUTOCONVERTPCM | SRC_DEFAULT_QUALITY lets shared mode resample the mix
-	// format to 16 kHz mono for us. Buffer: 500 ms in 100 ns units.
-	if hr := client.Call(clientInit, 0, 0x80000000|0x08000000, 5_000_000, 0, uintptr(unsafe.Pointer(&format)), 0); winapi.Failed(hr) {
-		if uint32(hr) == 0x88890008 {
-			return errors.New("麦克风被其他程序独占")
-		}
-		return winapi.HRError("初始化麦克风", hr)
-	}
 	var capture *winapi.Object
 	if hr := client.Call(clientService, uintptr(unsafe.Pointer(&iidCapture)), uintptr(unsafe.Pointer(&capture))); winapi.Failed(hr) {
 		return winapi.HRError("获取采集接口", hr)
@@ -187,33 +217,25 @@ func record(ctx context.Context, e *winapi.Object, deviceID string, chunks chan<
 	}
 	defer client.Call(clientStop)
 	ready()
-	const chunkSize = 1280 // 40 ms
-	pending := make([]byte, 0, chunkSize*2)
-	// Reading once per chunk is enough with a 500 ms buffer. An event-driven
-	// stream would not wake less: shared mode signals every 10 ms period.
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
+	return streamChunks(ctx, chunks, func(pending []byte) ([]byte, error) {
 		for {
 			var frames uint32
 			if hr := capture.Call(captureNextSize, uintptr(unsafe.Pointer(&frames))); winapi.Failed(hr) {
-				if uint32(hr) == 0x88890004 {
-					return errors.New("麦克风已断开")
+				if uint32(hr) == errDeviceInvalidated {
+					return pending, errors.New("麦克风已断开")
 				}
-				return winapi.HRError("读取麦克风", hr)
+				return pending, winapi.HRError("读取麦克风", hr)
 			}
 			if frames == 0 {
-				break
+				return pending, nil
 			}
 			var data unsafe.Pointer
 			var flags uint32
 			if hr := capture.Call(captureGet, uintptr(unsafe.Pointer(&data)), uintptr(unsafe.Pointer(&frames)), uintptr(unsafe.Pointer(&flags)), 0, 0); winapi.Failed(hr) {
-				return winapi.HRError("读取麦克风", hr)
+				if uint32(hr) == errDeviceInvalidated {
+					return pending, errors.New("麦克风已断开")
+				}
+				return pending, winapi.HRError("读取麦克风", hr)
 			}
 			if flags&2 != 0 || data == nil { // AUDCLNT_BUFFERFLAGS_SILENT
 				pending = append(pending, make([]byte, frames*2)...)
@@ -222,13 +244,5 @@ func record(ctx context.Context, e *winapi.Object, deviceID string, chunks chan<
 			}
 			capture.Call(captureRelease, uintptr(frames))
 		}
-		for len(pending) >= chunkSize {
-			select {
-			case chunks <- append([]byte(nil), pending[:chunkSize]...):
-			default:
-				return fmt.Errorf("音频发送积压，已停止以避免丢失语音")
-			}
-			pending = append(pending[:0], pending[chunkSize:]...)
-		}
-	}
+	})
 }

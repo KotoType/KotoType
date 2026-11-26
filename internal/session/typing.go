@@ -43,7 +43,7 @@ var AutoStops = []config.Choice{
 
 const (
 	sentenceEnders = "。！？!?"
-	otherMarks     = "，、；：,"
+	otherMarks     = "，、；：,“”‘’《》〈〉（）【】…—"
 )
 
 // Format applies the punctuation setting locally on the recognized text. A "."

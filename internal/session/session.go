@@ -42,6 +42,8 @@ type Controller struct {
 	OnLevel   func(float64)        // Optional lock-free microphone level sink (0..1).
 
 	mu       sync.Mutex
+	starting bool
+	aborted  bool
 	abort    context.CancelFunc // Stop typing at once.
 	finish   context.CancelFunc // Close the microphone, still type the last result.
 	finished chan struct{}
@@ -63,6 +65,9 @@ func (c *Controller) Toggle() {
 func (c *Controller) Stop() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.starting {
+		c.aborted = true
+	}
 	if c.abort != nil {
 		c.abort()
 	}
@@ -70,23 +75,64 @@ func (c *Controller) Stop() {
 
 func (c *Controller) Start() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.abort != nil {
+	if c.starting || c.abort != nil {
+		c.mu.Unlock()
 		return
 	}
+	c.starting = true
+	c.aborted = false
+	prev := c.finished
+	c.mu.Unlock()
+
+	cleared := false
+	defer func() {
+		if !cleared {
+			c.mu.Lock()
+			c.starting = false
+			c.mu.Unlock()
+		}
+	}()
+
 	// The previous capture must have released the microphone.
-	if c.finished != nil {
-		<-c.finished
+	if prev != nil {
+		<-prev
 	}
+	c.mu.Lock()
+	aborted := c.aborted
+	c.mu.Unlock()
+	if aborted {
+		return
+	}
+
 	target, err := c.Acquire()
 	if err != nil {
-		c.OnState(State{Phase: Idle, Message: err.Error()})
+		c.mu.Lock()
+		aborted = c.aborted
+		c.starting = false
+		cleared = true
+		c.mu.Unlock()
+		if !aborted {
+			c.OnState(State{Phase: Idle, Message: err.Error()})
+		}
+		return
+	}
+
+	c.mu.Lock()
+	if c.aborted {
+		c.starting = false
+		cleared = true
+		c.mu.Unlock()
+		target.Release()
 		return
 	}
 	ctx, abort := context.WithCancel(context.Background())
 	listening, finish := context.WithCancel(ctx)
 	done := make(chan struct{})
+	c.starting = false
+	cleared = true
 	c.abort, c.finish, c.finished = abort, finish, done
+	c.mu.Unlock()
+
 	go func() {
 		defer close(done)
 		message := c.run(ctx, listening, target)

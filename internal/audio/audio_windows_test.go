@@ -62,6 +62,49 @@ func TestLevel(t *testing.T) {
 	}
 }
 
+func TestStreamChunks(t *testing.T) {
+	t.Run("SplitsAndCancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		chunks := make(chan []byte, 4)
+		calls := 0
+		err := streamChunks(ctx, chunks, func(pending []byte) ([]byte, error) {
+			calls++
+			switch calls {
+			case 1:
+				return append(pending, make([]byte, 640)...), nil
+			case 2:
+				return append(pending, make([]byte, 1920)...), nil
+			default:
+				cancel()
+				return pending, nil
+			}
+		})
+		if err != nil {
+			t.Fatalf("streamChunks returned error: %v", err)
+		}
+		if len(chunks) != 2 {
+			t.Fatalf("got %d chunks, want 2", len(chunks))
+		}
+		for i := range 2 {
+			if c := <-chunks; len(c) != 1280 {
+				t.Fatalf("chunk %d length = %d, want 1280", i, len(c))
+			}
+		}
+	})
+
+	t.Run("BackpressureError", func(t *testing.T) {
+		chunks := make(chan []byte, 1)
+		chunks <- make([]byte, 1280)
+		err := streamChunks(context.Background(), chunks, func(pending []byte) ([]byte, error) {
+			return append(pending, make([]byte, 1280)...), nil
+		})
+		if err == nil {
+			t.Fatal("expected overflow error when chunks channel is full")
+		}
+	})
+}
+
 func TestAECCaptureAndDuck(t *testing.T) {
 	if os.Getenv("KOTOTYPE_LIVE_AUDIO") == "" {
 		t.Skip("set KOTOTYPE_LIVE_AUDIO=1 to run live audio hardware and volume ducking tests")

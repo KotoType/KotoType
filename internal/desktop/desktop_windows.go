@@ -27,6 +27,8 @@ var (
 	iidIAccessible    = windows.GUID{Data1: 0x618736e0, Data2: 0x3c3d, Data3: 0x11cf, Data4: [8]byte{0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}}
 )
 
+const accLocation = 22 // IAccessible::accLocation
+
 // target is a text field reached through the KotoType text service, which
 // edits it as a composition on the application's UI thread.
 type target struct {
@@ -36,6 +38,7 @@ type target struct {
 	anchor      image.Rectangle
 	anchored    bool
 	anchorDirty bool // Set after Compose so the next poll refreshes caret position once laid out.
+	queryMisses int  // Consecutive tipQuery timeouts; accessed on the worker thread only.
 	done        chan struct{}
 	reason      string // Written once under mu before done closes.
 }
@@ -181,14 +184,19 @@ func Close() {
 }
 
 // stillFocused reports whether t's window is in front and the text service
-// still reports the same focus. A busy application that does not answer in
-// time keeps its target.
+// still reports the same focus. Brief timeouts from a busy application are
+// tolerated, but 3 consecutive misses (~300 ms) end the target.
 func stillFocused(t *target) bool {
 	if w, _, _ := getForeground.Call(); w != t.window {
 		return false
 	}
 	state, ok := tipSend(t.tip, tipQuery, "")
-	return !ok || state == t.state
+	if !ok {
+		t.queryMisses++
+		return t.queryMisses < 3
+	}
+	t.queryMisses = 0
+	return state == t.state
 }
 
 // Acquire locks the focused text field of another process. Only the text
@@ -271,7 +279,7 @@ func accessibleCaret(window uintptr) (image.Rectangle, bool) {
 		}
 		var l, t, w, h int32
 		child := winapi.Variant{VT: 3} // VT_I4, CHILDID_SELF (0)
-		hr = acc.Call(22, uintptr(unsafe.Pointer(&l)), uintptr(unsafe.Pointer(&t)),
+		hr = acc.Call(accLocation, uintptr(unsafe.Pointer(&l)), uintptr(unsafe.Pointer(&t)),
 			uintptr(unsafe.Pointer(&w)), uintptr(unsafe.Pointer(&h)), uintptr(unsafe.Pointer(&child)))
 		acc.Release()
 		if !winapi.Failed(hr) && (h >= 6 || w >= 2) {
