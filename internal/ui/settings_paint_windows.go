@@ -44,10 +44,14 @@ func computeSettingsLayout() {
 			idx := start + j
 			ry := cardTop + float32(j)*rowH
 			settings.rows[idx].rowRect = rectF{marginX, ry, marginX + leftW, ry + rowH}
-			switch settings.form[idx].kind {
-			case fieldToggle:
+			switch {
+			case idx == 0:
+				const refreshW, gap = 30, 6
+				settings.provRefreshRect = rectF{marginX + leftW - 14 - refreshW, ry + 5, marginX + leftW - 14, ry + rowH - 5}
+				settings.rows[idx].box = rectF{marginX + 132, ry + 5, settings.provRefreshRect.L - gap, ry + rowH - 5}
+			case settings.form[idx].kind == fieldToggle:
 				settings.rows[idx].box = rectF{marginX + leftW - 96, ry + 5, marginX + leftW - 14, ry + rowH - 5}
-			case fieldNumber:
+			case settings.form[idx].kind == fieldNumber:
 				settings.rows[idx].box = rectF{marginX + 132, ry + 5, marginX + 132 + 76, ry + rowH - 5}
 			default:
 				settings.rows[idx].box = rectF{marginX + 132, ry + 5, marginX + leftW - 14, ry + rowH - 5}
@@ -85,7 +89,7 @@ func computeSettingsLayout() {
 	settings.testBoxRect = rectF{rightX + 14, testTop + 76, rightX + rightW - 14, leftBottom - 14}
 
 	settings.footerY = leftBottom + 12
-	aboutLabel := "关于 KotoType " + opts.Version
+	aboutLabel := "关于 KotoType " + app.opts.Version
 	aboutW, _ := measureText(aboutLabel, textFont{size: 12.5, middle: true}, 400)
 	aboutBtnW := float32(math.Ceil(float64(aboutW))) + 34
 	settings.aboutRect = rectF{settingsW - marginX - aboutBtnW, settings.footerY, settingsW - marginX, settings.footerY + 32}
@@ -101,6 +105,8 @@ func settingsHit(xPx, yPx int32) int {
 		}
 	}
 	switch {
+	case app.opts.Providers != nil && settings.provRefreshRect.contains(x, y):
+		return ctrlRefreshProviders
 	case settings.cfgLocRect.contains(x, y):
 		return ctrlCfgLoc
 	case settings.cfgDirRect.contains(x, y):
@@ -144,6 +150,10 @@ func drawButton(c *canvas, r rectF, label, icon string, primary, enabled, hovere
 	f := textFont{size: 13.5, align: 2, middle: true}
 	if icon == "" {
 		c.text(label, r, f, fg)
+		return
+	}
+	if label == "" {
+		c.text(icon, r, textFont{size: 12.5, icon: true, align: 2, middle: true}, fg)
 		return
 	}
 	tw, _ := measureText(label, f, r.width())
@@ -228,17 +238,17 @@ func paintSettings() {
 					c.text(f.unit, rectF{r.box.R + 10, r.rowRect.T, g.rect.R - 14, r.rowRect.B}, textFont{size: 12.5, middle: true}, th.subtle)
 				}
 			case fieldToggle:
-				drawToggle(c, r.box, f.get(&cfg) == f.onValue, hovered, pressed)
+				drawToggle(c, r.box, f.get(&app.cfg) == f.onValue, hovered, pressed)
 			case fieldHotkey:
 				if settings.recording == i {
 					c.fill(r.box, 4, th.accent.alpha(0.10))
 					c.stroke(r.box.inset(0.75), 3.5, 1.5, th.accent)
 					c.text("请按下新的快捷键（Esc 取消）", r.box.inset(4), textFont{size: 12.5, align: 2, middle: true}, th.accent)
 				} else {
-					drawButton(c, r.box, desktop.HotkeyName(f.get(&cfg)), "", false, r.enabled, hovered, pressed)
+					drawButton(c, r.box, desktop.HotkeyName(f.get(&app.cfg)), "", false, r.enabled, hovered, pressed)
 				}
 			default:
-				open := visible(popupWnd) && popupTag == i
+				open := visible(popup.hwnd) && popup.tag == i
 				fill, border, fg, chev := th.control, th.controlBorder, th.text, th.subtle
 				switch {
 				case !r.enabled:
@@ -258,6 +268,9 @@ func paintSettings() {
 				}
 				c.text(val, rectF{r.box.L + 10, r.box.T, r.box.R - 26, r.box.B}, textFont{size: 13.5, middle: true}, fg)
 				c.text("\ue70d", rectF{r.box.R - 24, r.box.T, r.box.R - 6, r.box.B}, textFont{size: 10, icon: true, align: 2, middle: true}, chev)
+				if i == 0 {
+					drawButton(c, settings.provRefreshRect, "", "\ue72c", false, app.opts.Providers != nil, settings.hover == ctrlRefreshProviders, settings.pressed == ctrlRefreshProviders)
+				}
 			}
 		}
 
@@ -266,7 +279,7 @@ func paintSettings() {
 			c.line(g.rect.L+14, settings.cfgRowRect.T+0.5, g.rect.R-14, settings.cfgRowRect.T+0.5, 1, th.divider)
 			c.text("配置位置", rectF{settings.cfgRowRect.L + 14, settings.cfgRowRect.T, settings.cfgRowRect.L + 126, settings.cfgRowRect.B}, labelFont, th.text)
 
-			open := visible(popupWnd) && popupTag == ctrlCfgLoc
+			open := visible(popup.hwnd) && popup.tag == ctrlCfgLoc
 			fill, border := th.control, th.controlBorder
 			switch {
 			case open:
@@ -341,8 +354,12 @@ func paintSettings() {
 		c.stroke(settings.testBoxRect.inset(0.5), 5.5, 1, th.controlBorder)
 	}
 
-	// Footer: unclipped note on the left, dynamically sized About link on the right.
-	c.text("更改立即保存，从下一次听写开始生效。", rectF{20, settings.footerY, settings.aboutRect.L - 12, settings.footerY + 32}, textFont{size: 12.5, middle: true}, th.subtle)
+	// Footer: save/load error or normal note on the left, dynamically sized About link on the right.
+	footerText, footerCol := "更改立即保存，从下一次听写开始生效。", th.subtle
+	if settings.saveError != "" {
+		footerText, footerCol = settings.saveError, th.danger
+	}
+	c.text(footerText, rectF{20, settings.footerY, settings.aboutRect.L - 12, settings.footerY + 32}, textFont{size: 12.5, middle: true}, footerCol)
 	if settings.hover == ctrlAbout {
 		bg := th.itemHover
 		if settings.pressed == ctrlAbout {
@@ -351,7 +368,7 @@ func paintSettings() {
 		c.fill(settings.aboutRect, 4, bg)
 	}
 	c.text("\ue946", rectF{settings.aboutRect.L + 8, settings.aboutRect.T, settings.aboutRect.L + 24, settings.aboutRect.B}, textFont{size: 13, icon: true, align: 2, middle: true}, th.accent)
-	c.text("关于 KotoType "+opts.Version, rectF{settings.aboutRect.L + 26, settings.aboutRect.T, settings.aboutRect.R - 8, settings.aboutRect.B}, textFont{size: 12.5, middle: true}, th.accent)
+	c.text("关于 KotoType "+app.opts.Version, rectF{settings.aboutRect.L + 26, settings.aboutRect.T, settings.aboutRect.R - 8, settings.aboutRect.B}, textFont{size: 12.5, middle: true}, th.accent)
 
 	c.end()
 }

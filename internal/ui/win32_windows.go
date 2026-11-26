@@ -77,9 +77,10 @@ var (
 	adjustWindowRect   = user32.NewProc("AdjustWindowRectExForDpi")
 	setWinEventHook    = user32.NewProc("SetWinEventHook")
 	unhookWinEvent     = user32.NewProc("UnhookWinEvent")
-	getClassName       = user32.NewProc("GetClassNameW")
-	getWindowText      = user32.NewProc("GetWindowTextW")
-	getDpiForMonitor   = shcore.NewProc("GetDpiForMonitor")
+	getClassName        = user32.NewProc("GetClassNameW")
+	getWindowText       = user32.NewProc("GetWindowTextW")
+	getWindowTextLength = user32.NewProc("GetWindowTextLengthW")
+	getDpiForMonitor    = shcore.NewProc("GetDpiForMonitor")
 	createFont         = gdi32.NewProc("CreateFontW")
 	deleteObject       = gdi32.NewProc("DeleteObject")
 	createSolidBrush   = gdi32.NewProc("CreateSolidBrush")
@@ -185,18 +186,21 @@ type wndClass struct {
 	IconSm     uintptr
 }
 
-var (
-	opts      Options
-	cfg       config.Config // The UI thread's copy of the settings.
-	instance  uintptr
-	mainWnd   uintptr // Hidden; owns the tray icon and receives posted work.
-	iconSmall uintptr
-	iconBig   uintptr
-	stateMu      sync.Mutex
-	latest       session.State
-	barLevelBits atomic.Uint64 // Lock-free float64 microphone RMS level (0..1).
-	taskbarUp    uintptr       // "TaskbarCreated": Explorer restarted, re-add the tray icon.
-)
+type appState struct {
+	opts          Options
+	cfg           config.Config // The UI thread's copy of the settings.
+	instance      uintptr
+	instanceMutex windows.Handle
+	mainWnd       uintptr // Hidden; owns the tray icon and receives posted work.
+	iconSmall     uintptr
+	iconBig       uintptr
+	stateMu       sync.Mutex
+	latest        session.State
+	barLevelBits  atomic.Uint64 // Lock-free float64 microphone RMS level (0..1).
+	taskbarUp     uintptr       // "TaskbarCreated": Explorer restarted, re-add the tray icon.
+}
+
+var app appState
 
 func str(s string) *uint16 {
 	p, _ := windows.UTF16PtrFromString(s)
@@ -218,7 +222,7 @@ func trackMouseLeave(hwnd uintptr) {
 
 func register(name string, proc func(hwnd, message, wParam, lParam uintptr) uintptr) {
 	cursor, _, _ := loadCursor.Call(0, 32512) // IDC_ARROW
-	class := wndClass{WndProc: syscall.NewCallback(proc), Instance: instance, Cursor: cursor, Icon: iconBig, IconSm: iconSmall, ClassName: str(name)}
+	class := wndClass{WndProc: syscall.NewCallback(proc), Instance: app.instance, Cursor: cursor, Icon: app.iconBig, IconSm: app.iconSmall, ClassName: str(name)}
 	class.Size = uint32(unsafe.Sizeof(class))
 	registerClass.Call(uintptr(unsafe.Pointer(&class)))
 }
@@ -252,7 +256,7 @@ func workArea(monitor uintptr) windows.Rect {
 // SM_CXSMICON), falling back to the stock one for builds without resources.
 func appIcon(metric uintptr) uintptr {
 	size, _, _ := getSystemMetrics.Call(metric)
-	icon, _, _ := loadImage.Call(instance, 1, 1, size, size, 0) // Resource 1, IMAGE_ICON
+	icon, _, _ := loadImage.Call(app.instance, 1, 1, size, size, 0) // Resource 1, IMAGE_ICON
 	if icon == 0 {
 		icon, _, _ = loadIcon.Call(0, 32512) // IDI_APPLICATION
 	}
@@ -262,7 +266,7 @@ func appIcon(metric uintptr) uintptr {
 // trimIdleMemory returns unused heap and working-set pages once every visible
 // window has been dismissed.
 func trimIdleMemory() {
-	if visible(settings.hwnd) || visible(aboutWnd) || visible(barWnd) || visible(popupWnd) {
+	if visible(settings.hwnd) || visible(about.hwnd) || visible(bar.hwnd) || visible(popup.hwnd) {
 		return
 	}
 	debug.FreeOSMemory()
@@ -309,14 +313,16 @@ func sameRunningExe(hwnd uintptr, pid uint32, version string) bool {
 // brought to the front; if a different version or path is running, the older
 // instance is asked to exit so this copy can take over cleanly.
 func SingleInstance(version string) bool {
-	if _, ok := acquireInstanceMutex(); ok {
+	if h, ok := acquireInstanceMutex(); ok {
+		app.instanceMutex = h
 		return true
 	}
 	for attempt := 0; attempt < 20; attempt++ {
 		running, _, _ := findWindow.Call(uintptr(unsafe.Pointer(str("KotoTypeMain"))), 0)
 		if running == 0 {
 			time.Sleep(50 * time.Millisecond)
-			if _, ok := acquireInstanceMutex(); ok {
+			if h, ok := acquireInstanceMutex(); ok {
+				app.instanceMutex = h
 				return true
 			}
 			continue
@@ -343,7 +349,8 @@ func SingleInstance(version string) bool {
 			windows.CloseHandle(proc)
 		}
 		for wait := 0; wait < 20; wait++ {
-			if _, ok := acquireInstanceMutex(); ok {
+			if h, ok := acquireInstanceMutex(); ok {
+				app.instanceMutex = h
 				return true
 			}
 			time.Sleep(50 * time.Millisecond)
@@ -360,40 +367,46 @@ func Alert(message string) {
 
 // Update publishes a session state from any goroutine.
 func Update(s session.State) {
-	stateMu.Lock()
-	latest = s
-	stateMu.Unlock()
-	if mainWnd != 0 {
-		postMessage.Call(mainWnd, wmBarRefresh, 0, 0)
+	app.stateMu.Lock()
+	app.latest = s
+	app.stateMu.Unlock()
+	if app.mainWnd != 0 {
+		postMessage.Call(app.mainWnd, wmBarRefresh, 0, 0)
 	}
 }
 
 // SetLevel records the current microphone RMS level (0..1) without waking the
 // UI message loop; the floating bar's animation timer samples it directly.
 func SetLevel(level float64) {
-	barLevelBits.Store(math.Float64bits(level))
+	app.barLevelBits.Store(math.Float64bits(level))
 }
 
 // Run creates the tray icon, bar, settings window and popup flyout and pumps
 // messages until the user chooses Exit.
 func Run(o Options) error {
 	runtime.LockOSThread()
-	opts, cfg = o, o.Config
-	instance, _, _ = getModuleHandle.Call(0)
+	defer func() {
+		if app.instanceMutex != 0 {
+			windows.CloseHandle(app.instanceMutex)
+			app.instanceMutex = 0
+		}
+	}()
+	app.opts, app.cfg = o, o.Config
+	app.instance, _, _ = getModuleHandle.Call(0)
 	loadTheme()
 	if !initDirect2D() {
 		return errors.New("初始化 Direct2D 失败")
 	}
 	defer releaseDirect2D()
-	iconSmall, iconBig = appIcon(49), appIcon(11) // SM_CXSMICON, SM_CXICON
-	taskbarUp, _, _ = registerMessage.Call(uintptr(unsafe.Pointer(str("TaskbarCreated"))))
+	app.iconSmall, app.iconBig = appIcon(49), appIcon(11) // SM_CXSMICON, SM_CXICON
+	app.taskbarUp, _, _ = registerMessage.Call(uintptr(unsafe.Pointer(str("TaskbarCreated"))))
 	register("KotoTypeMain", mainProc)
 	register("KotoTypeBar", barProc)
 	register("KotoTypeSettings", settingsProc)
 	register("KotoTypeAbout", aboutProc)
 	register("KotoTypePopup", popupProc)
-	mainWnd, _, _ = createWindow.Call(0, uintptr(unsafe.Pointer(str("KotoTypeMain"))), uintptr(unsafe.Pointer(str("KotoType "+o.Version))), 0, 0, 0, 0, 0, 0, 0, instance, 0)
-	if mainWnd == 0 {
+	app.mainWnd, _, _ = createWindow.Call(0, uintptr(unsafe.Pointer(str("KotoTypeMain"))), uintptr(unsafe.Pointer(str("KotoType "+o.Version))), 0, 0, 0, 0, 0, 0, 0, app.instance, 0)
+	if app.mainWnd == 0 {
 		return errors.New("创建主窗口失败")
 	}
 	createBar()
@@ -437,9 +450,9 @@ type notifyData struct {
 
 // tray adds (0), updates (1) or removes (2) the notification-area icon.
 func tray(action uintptr) {
-	data := notifyData{Wnd: mainWnd, ID: 1, Flags: 1 | 2 | 4, CallbackMsg: wmTray, Icon: iconSmall} // MESSAGE | ICON | TIP
+	data := notifyData{Wnd: app.mainWnd, ID: 1, Flags: 1 | 2 | 4, CallbackMsg: wmTray, Icon: app.iconSmall} // MESSAGE | ICON | TIP
 	data.Size = uint32(unsafe.Sizeof(data))
-	copy(data.Tip[:], windows.StringToUTF16("KotoType · "+desktop.HotkeyName(cfg.Hotkey)))
+	copy(data.Tip[:], windows.StringToUTF16("KotoType · "+desktop.HotkeyName(app.cfg.Hotkey)))
 	notifyIcon.Call(action, uintptr(unsafe.Pointer(&data)))
 }
 
@@ -450,13 +463,13 @@ func trayMenu() {
 	var dpi, dpiY uint32
 	getDpiForMonitor.Call(monitor, 0, uintptr(unsafe.Pointer(&dpi)), uintptr(unsafe.Pointer(&dpiY)))
 	barLabel := "显示语音条"
-	if visible(barWnd) {
+	if visible(bar.hwnd) {
 		barLabel = "隐藏语音条"
 	}
 	items := []popupItem{
 		{label: barLabel, icon: "\ue720"},
 		{label: "设置…", icon: "\ue713"},
-		{label: "关于 KotoType " + opts.Version, icon: "\ue946"},
+		{label: "关于 KotoType " + app.opts.Version, icon: "\ue946"},
 		{separator: true},
 		{label: "退出", icon: "\ue7e8"},
 	}
@@ -464,7 +477,7 @@ func trayMenu() {
 	showPopup(0, anchor, 180, max(int(dpi), 96), items, -1, -2, func(choice int) {
 		switch choice {
 		case 0:
-			if visible(barWnd) {
+			if visible(bar.hwnd) {
 				hideBar()
 			} else {
 				showBarIdle()
@@ -474,7 +487,7 @@ func trayMenu() {
 		case 2:
 			showAbout()
 		case 4:
-			destroyWindow.Call(mainWnd)
+			destroyWindow.Call(app.mainWnd)
 		}
 	})
 }
@@ -489,9 +502,9 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmBarRefresh:
-		stateMu.Lock()
-		s := latest
-		stateMu.Unlock()
+		app.stateMu.Lock()
+		s := app.latest
+		app.stateMu.Unlock()
 		applyState(s)
 		return 0
 	case wmTestRefresh:
@@ -516,7 +529,7 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	case wmTray:
 		switch lParam & 0xffff {
 		case wmLButtonUp:
-			if visible(barWnd) {
+			if visible(bar.hwnd) {
 				hideBar()
 			} else {
 				showBarIdle()
@@ -527,18 +540,16 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmDestroy:
 		tray(2) // NIM_DELETE
-		if barWinEventHook != 0 {
-			unhookWinEvent.Call(barWinEventHook)
-			barWinEventHook = 0
-		}
+		unhookBarForeground()
 		closePopup()
+		flushAllFieldEdits()
 		stopTest()
-		opts.Stop()
-		barCanvas.release()
+		app.opts.Stop()
+		bar.canvas.release()
 		destroyFieldEdits()
 		settings.canvas.release()
 		releaseAboutSurface()
-		popupCanvas.release()
+		popup.canvas.release()
 		if settings.testEditFont != 0 {
 			deleteObject.Call(settings.testEditFont)
 			settings.testEditFont = 0
@@ -550,7 +561,7 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		postQuitMessage.Call(0)
 		return 0
 	}
-	if message == taskbarUp && taskbarUp != 0 {
+	if message == app.taskbarUp && app.taskbarUp != 0 {
 		tray(0)
 		return 0
 	}

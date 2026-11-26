@@ -43,34 +43,39 @@ const (
 	edgeBottom
 )
 
+type barState struct {
+	hwnd            uintptr
+	winEventHook    uintptr
+	dpi             int // Scale of the monitor the bar is on.
+	curW, curH      int // Current logical size in 96-DPI DIPs.
+	state           session.State
+	text            string    // Last transcript; survives the dictation ending.
+	pulseStart      time.Time // Start time of the listening breathing animation.
+	smoothLevel     float32   // Smoothed microphone level (0..1) sampled by the pulse timer.
+	hover           int
+	pressed         int
+	resizeEdge      int // Non-zero bitmask of edge* while dragging an edge.
+	resizeStartPt   point
+	resizeStartRect windows.Rect
+	miniPressed     bool
+	miniDragging    bool
+	miniDragStartPt point
+	miniWinStartPt  point
+	closed          bool    // The user closed the bar mid-dictation; stay hidden until it has ended.
+	userMoved       bool    // The user manually dragged the bar during this dictation.
+	owner           uintptr // Window the bar is about; 0 when shown from the tray.
+	canvas          *canvas
+	tailSrc         string
+	tailW, tailH    float32
+	tailFitted      string
+}
+
 var (
-	barWnd             uintptr
-	barWinEventHook    uintptr
-	barDPI             int // Scale of the monitor the bar is on.
-	barCurW, barCurH   int // Current logical size in 96-DPI DIPs.
-	barState           session.State
-	barText            string    // Last transcript; survives the dictation ending.
-	barPulseStart      time.Time // Start time of the listening breathing animation.
-	barSmoothLevel     float32   // Smoothed microphone level (0..1) sampled by the pulse timer.
-	barHover           int
-	barPressed         int
-	barResizeEdge      int // Non-zero bitmask of edge* while dragging an edge.
-	barResizeStartPt   point
-	barResizeStartRect windows.Rect
-	barMiniPressed     bool
-	barMiniDragging    bool
-	barMiniDragStartPt point
-	barMiniWinStartPt  point
-	barClosed          bool    // The user closed the bar mid-dictation; stay hidden until it has ended.
-	barUserMoved       bool    // The user manually dragged the bar during this dictation.
-	barOwner           uintptr // Window the bar is about; 0 when shown from the tray.
-	barCanvas          *canvas
-	barTailSrc         string
-	barTailW, barTailH float32
-	barTailFitted      string
+	bar             barState
+	barForegroundCB = syscall.NewCallback(barForeground)
 )
 
-func px(v int) int32 { return int32(v * barDPI / 96) }
+func px(v int) int32 { return int32(v * bar.dpi / 96) }
 
 func clampBarSize(w, h int) (int, int) {
 	if w <= 0 {
@@ -82,28 +87,28 @@ func clampBarSize(w, h int) (int, int) {
 	return max(barMinW, min(w, barMaxW)), max(barMinH, min(h, barMaxH))
 }
 
-func barMini() bool { return cfg.MiniBar() }
+func barMini() bool { return app.cfg.MiniBar() }
 
 func barSize() (int, int) {
 	if barMini() {
 		return barMiniSize, barMiniSize
 	}
-	return barCurW, barCurH
+	return bar.curW, bar.curH
 }
 
 func barMicCenter() image.Point {
 	if barMini() {
 		return image.Pt(barMiniSize/2, barMiniSize/2)
 	}
-	return image.Pt(25, barCurH/2)
+	return image.Pt(25, bar.curH/2)
 }
 
 func barButtonBoxes() (closeR, settingsR image.Rectangle) {
-	top := (barCurH - 24) / 2
-	if barCurH > 72 {
+	top := (bar.curH - 24) / 2
+	if bar.curH > 72 {
 		top = 10
 	}
-	closeRight := barCurW - 8
+	closeRight := bar.curW - 8
 	closeLeft := closeRight - 24
 	setRight := closeLeft - 2
 	setLeft := setRight - 24
@@ -111,17 +116,33 @@ func barButtonBoxes() (closeR, settingsR image.Rectangle) {
 }
 
 func createBar() {
-	barCurW, barCurH = clampBarSize(cfg.BarWidth, cfg.BarHeight)
-	barWnd, _, _ = createWindow.Call(wsExTopmost|wsExToolWin|wsExNoActive, uintptr(unsafe.Pointer(str("KotoTypeBar"))), uintptr(unsafe.Pointer(str("KotoType"))), wsPopup,
-		0, 0, 0, 0, 0, 0, instance, 0)
+	bar.curW, bar.curH = clampBarSize(app.cfg.BarWidth, app.cfg.BarHeight)
+	bar.hwnd, _, _ = createWindow.Call(wsExTopmost|wsExToolWin|wsExNoActive, uintptr(unsafe.Pointer(str("KotoTypeBar"))), uintptr(unsafe.Pointer(str("KotoType"))), wsPopup,
+		0, 0, 0, 0, 0, 0, app.instance, 0)
 	round := int32(2) // DWMWCP_ROUND: Windows 11 rounded corners, border and shadow.
-	dwmSetAttribute.Call(barWnd, 33, uintptr(unsafe.Pointer(&round)), 4)
-	styleFrame(barWnd, false)
-	barCanvas = newCanvas(barWnd, 96)
+	dwmSetAttribute.Call(bar.hwnd, 33, uintptr(unsafe.Pointer(&round)), 4)
+	styleFrame(bar.hwnd, false)
+	bar.canvas = newCanvas(bar.hwnd, 96)
 	setBarDPI(96)
-	// EVENT_SYSTEM_FOREGROUND, delivered to this thread's message loop
-	// (WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS).
-	barWinEventHook, _, _ = setWinEventHook.Call(3, 3, 0, syscall.NewCallback(barForeground), 0, 0, 0x2)
+}
+
+func unhookBarForeground() {
+	if bar.winEventHook != 0 {
+		unhookWinEvent.Call(bar.winEventHook)
+		bar.winEventHook = 0
+	}
+}
+
+func syncBarForegroundHook() {
+	if visible(bar.hwnd) && bar.owner != 0 {
+		if bar.winEventHook == 0 {
+			// EVENT_SYSTEM_FOREGROUND, delivered to this thread's message loop
+			// (WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS).
+			bar.winEventHook, _, _ = setWinEventHook.Call(3, 3, 0, barForegroundCB, 0, 0, 0x2)
+		}
+		return
+	}
+	unhookBarForeground()
 }
 
 // barForeground puts the bar away as soon as the user switches away from the
@@ -130,7 +151,7 @@ func createBar() {
 // checked instead. The taskbar does not count, so the tray icon still works.
 func barForeground(_, _, _, _, _, _, _ uintptr) uintptr {
 	foreground, _, _ := getForeground.Call()
-	if barOwner == 0 || foreground == 0 || foreground == barOwner || !visible(barWnd) {
+	if bar.owner == 0 || foreground == 0 || foreground == bar.owner || !visible(bar.hwnd) {
 		return 0
 	}
 	var class [64]uint16
@@ -144,66 +165,68 @@ func barForeground(_, _, _, _, _, _, _ uintptr) uintptr {
 }
 
 func hideBar() {
-	killTimer.Call(barWnd, hideTimer)
-	killTimer.Call(barWnd, pulseTimer)
-	barPulseStart = time.Time{}
-	barSmoothLevel = 0
-	showWindow.Call(barWnd, swHide)
-	barCanvas.release()
+	unhookBarForeground()
+	killTimer.Call(bar.hwnd, hideTimer)
+	killTimer.Call(bar.hwnd, pulseTimer)
+	bar.pulseStart = time.Time{}
+	bar.smoothLevel = 0
+	bar.owner = 0
+	showWindow.Call(bar.hwnd, swHide)
+	bar.canvas.release()
 	trimIdleMemory()
 }
 
 // closeBar ends the dictation and hides the bar until the next one starts.
 func closeBar() {
-	barClosed = barState.Phase != session.Idle
-	go opts.Stop()
+	bar.closed = bar.state.Phase != session.Idle
+	go app.opts.Stop()
 	hideBar()
 }
 
 // applyBarShape switches between per-pixel alpha glass composition (for the
 // antialiased circular mini indicator) and the Windows 11 rounded DWM frame.
 func applyBarShape() {
-	if barWnd == 0 {
+	if bar.hwnd == 0 {
 		return
 	}
 	if barMini() {
 		noRound := int32(1)            // DWMWCP_DONOTROUND
 		noBorder := uint32(0xfffffffe) // DWMWA_COLOR_NONE
-		dwmSetAttribute.Call(barWnd, 33, uintptr(unsafe.Pointer(&noRound)), 4)
-		dwmSetAttribute.Call(barWnd, 34, uintptr(unsafe.Pointer(&noBorder)), 4)
+		dwmSetAttribute.Call(bar.hwnd, 33, uintptr(unsafe.Pointer(&noRound)), 4)
+		dwmSetAttribute.Call(bar.hwnd, 34, uintptr(unsafe.Pointer(&noBorder)), 4)
 		margins := [4]int32{-1, -1, -1, -1}
-		dwmExtendFrame.Call(barWnd, uintptr(unsafe.Pointer(&margins)))
+		dwmExtendFrame.Call(bar.hwnd, uintptr(unsafe.Pointer(&margins)))
 		return
 	}
 	margins := [4]int32{0, 0, 0, 0}
-	dwmExtendFrame.Call(barWnd, uintptr(unsafe.Pointer(&margins)))
+	dwmExtendFrame.Call(bar.hwnd, uintptr(unsafe.Pointer(&margins)))
 	defaultBorder := uint32(0xffffffff) // DWMWA_COLOR_DEFAULT
 	round := int32(2)                   // DWMWCP_ROUND: Windows 11 rounded corners, border and shadow.
-	dwmSetAttribute.Call(barWnd, 34, uintptr(unsafe.Pointer(&defaultBorder)), 4)
-	dwmSetAttribute.Call(barWnd, 33, uintptr(unsafe.Pointer(&round)), 4)
+	dwmSetAttribute.Call(bar.hwnd, 34, uintptr(unsafe.Pointer(&defaultBorder)), 4)
+	dwmSetAttribute.Call(bar.hwnd, 33, uintptr(unsafe.Pointer(&round)), 4)
 }
 
 // setBarDPI sizes the bar for the monitor it is on.
 func setBarDPI(dpi int) {
-	if dpi == barDPI {
+	if dpi == bar.dpi {
 		return
 	}
-	barDPI = dpi
-	barCanvas.setDPI(dpi)
+	bar.dpi = dpi
+	bar.canvas.setDPI(dpi)
 	w, h := barSize()
-	setWindowPos.Call(barWnd, 0, 0, 0, uintptr(px(w)), uintptr(px(h)), 0x2|0x4|0x10) // NOMOVE | NOZORDER | NOACTIVATE
+	setWindowPos.Call(bar.hwnd, 0, 0, 0, uintptr(px(w)), uintptr(px(h)), 0x2|0x4|0x10) // NOMOVE | NOZORDER | NOACTIVATE
 	applyBarShape()
 }
 
 func syncBarStyle() {
-	if barWnd == 0 {
+	if bar.hwnd == 0 {
 		return
 	}
-	if barMini() && barResizeEdge != 0 {
+	if barMini() && bar.resizeEdge != 0 {
 		finishBarResize(true)
 	}
 	w, h := barSize()
-	setWindowPos.Call(barWnd, 0, 0, 0, uintptr(px(w)), uintptr(px(h)), 0x2|0x4|0x10) // NOMOVE | NOZORDER | NOACTIVATE
+	setWindowPos.Call(bar.hwnd, 0, 0, 0, uintptr(px(w)), uintptr(px(h)), 0x2|0x4|0x10) // NOMOVE | NOZORDER | NOACTIVATE
 	applyBarShape()
 }
 
@@ -211,16 +234,16 @@ func barEdge(xPx, yPx int32) int {
 	if barMini() {
 		return 0
 	}
-	x, y := int(xPx)*96/barDPI, int(yPx)*96/barDPI
+	x, y := int(xPx)*96/bar.dpi, int(yPx)*96/bar.dpi
 	edge := 0
 	if x < barResizeGrip {
 		edge |= edgeLeft
-	} else if x >= barCurW-barResizeGrip {
+	} else if x >= bar.curW-barResizeGrip {
 		edge |= edgeRight
 	}
 	if y < barResizeGrip {
 		edge |= edgeTop
-	} else if y >= barCurH-barResizeGrip {
+	} else if y >= bar.curH-barResizeGrip {
 		edge |= edgeBottom
 	}
 	return edge
@@ -245,7 +268,7 @@ func barHit(x, y int32) int {
 	if barMini() {
 		return hitMic
 	}
-	p := image.Pt(int(x)*96/barDPI, int(y)*96/barDPI)
+	p := image.Pt(int(x)*96/bar.dpi, int(y)*96/bar.dpi)
 	d := p.Sub(barMicCenter())
 	if d.X*d.X+d.Y*d.Y <= 19*19 {
 		return hitMic
@@ -294,58 +317,59 @@ func placeBar(s session.State) {
 	}
 	x = max(work.Left, min(x, work.Right-w))
 	y = max(work.Top, min(y, work.Bottom-h))
-	setWindowPos.Call(barWnd, ^uintptr(0), uintptr(x), uintptr(y), 0, 0, 0x1|0x10) // HWND_TOPMOST, NOSIZE | NOACTIVATE
+	setWindowPos.Call(bar.hwnd, ^uintptr(0), uintptr(x), uintptr(y), 0, 0, 0x1|0x10) // HWND_TOPMOST, NOSIZE | NOACTIVATE
 }
 
 func showBarIdle() {
-	if !visible(barWnd) {
+	if !visible(bar.hwnd) {
 		placeBar(session.State{})
-		barOwner = 0
+		bar.owner = 0
 	}
-	styleFrame(barWnd, false)
-	showWindow.Call(barWnd, swShowNoActive)
-	invalidateRect.Call(barWnd, 0, 0)
+	styleFrame(bar.hwnd, false)
+	showWindow.Call(bar.hwnd, swShowNoActive)
+	syncBarForegroundHook()
+	invalidateRect.Call(bar.hwnd, 0, 0)
 }
 
 func applyState(s session.State) {
-	was := barState.Phase
-	prevText, prevMsg, prevAnchor := barText, barState.Message, barState.Anchor
+	was := bar.state.Phase
+	prevText, prevMsg, prevAnchor := bar.text, bar.state.Message, bar.state.Anchor
 	if was == session.Idle && s.Phase != session.Idle {
-		if cfg.SoundEnabled() {
+		if app.cfg.SoundEnabled() {
 			play(startSound)
 		}
-		barText = ""
-		barUserMoved = false
+		bar.text = ""
+		bar.userMoved = false
 		placeBar(s)
-		barOwner, _, _ = getForeground.Call()
-	} else if s.Phase != session.Idle && s.Placed && !barUserMoved &&
+		bar.owner, _, _ = getForeground.Call()
+	} else if s.Phase != session.Idle && s.Placed && !bar.userMoved &&
 		(s.Anchor.Min.Y != prevAnchor.Min.Y || s.Anchor.Max.Y != prevAnchor.Max.Y) {
 		// Caret wrapped onto a new line: follow it vertically so the bar never covers typed text.
 		placeBar(s)
 	}
-	if was != session.Idle && s.Phase == session.Idle && cfg.SoundEnabled() {
+	if was != session.Idle && s.Phase == session.Idle && app.cfg.SoundEnabled() {
 		play(stopSound)
 	}
 	if s.Text != "" {
-		barText = session.Format(s.Text, cfg.Punctuation)
+		bar.text = session.Format(s.Text, app.cfg.Punctuation)
 	}
-	barState = s
-	if barClosed {
+	bar.state = s
+	if bar.closed {
 		// The dictation being aborted still reports its last states.
-		barClosed = s.Phase != session.Idle
+		bar.closed = s.Phase != session.Idle
 		return
 	}
 	if s.Phase == session.Listening && was != session.Listening {
-		barPulseStart = time.Now()
-		barSmoothLevel = 0
-		setTimer.Call(barWnd, pulseTimer, pulseInterval, 0)
+		bar.pulseStart = time.Now()
+		bar.smoothLevel = 0
+		setTimer.Call(bar.hwnd, pulseTimer, pulseInterval, 0)
 	} else if s.Phase != session.Listening && was == session.Listening {
-		killTimer.Call(barWnd, pulseTimer)
-		barPulseStart = time.Time{}
-		barSmoothLevel = 0
+		killTimer.Call(bar.hwnd, pulseTimer)
+		bar.pulseStart = time.Time{}
+		bar.smoothLevel = 0
 	}
 	if s.Phase == session.Idle {
-		delay := cfg.HideDelayMs()
+		delay := app.cfg.HideDelayMs()
 		// When delay is 0 and an active dictation just finished, hide immediately.
 		if delay == 0 && was != session.Idle {
 			hideBar()
@@ -355,51 +379,56 @@ func applyState(s session.State) {
 			delay = config.DefaultHideDelayMs // Keep standalone error notices readable.
 		}
 		// Also surfaces "focus is not a text field" when nothing started.
-		if !visible(barWnd) {
+		if !visible(bar.hwnd) {
 			placeBar(s)
-			barOwner, _, _ = getForeground.Call()
+			bar.owner, _, _ = getForeground.Call()
 		}
-		setTimer.Call(barWnd, hideTimer, delay, 0)
+		setTimer.Call(bar.hwnd, hideTimer, delay, 0)
 	} else {
-		killTimer.Call(barWnd, hideTimer)
+		killTimer.Call(bar.hwnd, hideTimer)
 	}
 	// Skip level-only updates while listening so the bar only repaints on text
 	// changes or the blink timer.
-	if s.Phase == was && barText == prevText && s.Message == prevMsg && visible(barWnd) {
+	if s.Phase == was && bar.text == prevText && s.Message == prevMsg && visible(bar.hwnd) {
+		syncBarForegroundHook()
 		return
 	}
-	styleFrame(barWnd, false)
-	showWindow.Call(barWnd, swShowNoActive)
-	invalidateRect.Call(barWnd, 0, 0)
+	styleFrame(bar.hwnd, false)
+	showWindow.Call(bar.hwnd, swShowNoActive)
+	syncBarForegroundHook()
+	invalidateRect.Call(bar.hwnd, 0, 0)
 }
 
 func finishBarResize(release bool) {
-	if barResizeEdge == 0 {
+	if bar.resizeEdge == 0 {
 		return
 	}
-	barResizeEdge = 0
+	bar.resizeEdge = 0
 	if release {
 		releaseCapture.Call()
 	}
-	if cfg.BarWidth != barCurW || cfg.BarHeight != barCurH {
-		cfg.BarWidth, cfg.BarHeight = barCurW, barCurH
-		opts.OnChange(cfg)
+	if app.cfg.BarWidth != bar.curW || app.cfg.BarHeight != bar.curH {
+		app.cfg.BarWidth, app.cfg.BarHeight = bar.curW, bar.curH
+		saveConfig()
+		if visible(settings.hwnd) {
+			invalidateRect.Call(settings.hwnd, 0, 0)
+		}
 	}
 }
 
 func sampleBarLevel() float32 {
-	raw := float32(math.Float64frombits(barLevelBits.Load()))
+	raw := float32(math.Float64frombits(app.barLevelBits.Load()))
 	if raw < 0 || math.IsNaN(float64(raw)) {
 		raw = 0
 	} else if raw > 1 {
 		raw = 1
 	}
-	if raw > barSmoothLevel {
-		barSmoothLevel += (raw - barSmoothLevel) * 0.45
+	if raw > bar.smoothLevel {
+		bar.smoothLevel += (raw - bar.smoothLevel) * 0.45
 	} else {
-		barSmoothLevel *= 0.84
+		bar.smoothLevel *= 0.84
 	}
-	return barSmoothLevel
+	return bar.smoothLevel
 }
 
 func barMiniMenu() {
@@ -412,14 +441,15 @@ func barMiniMenu() {
 		{label: "隐藏", icon: "\ue711"},
 	}
 	anchor := windows.Rect{Left: p.X, Top: p.Y, Right: p.X, Bottom: p.Y}
-	showPopup(0, anchor, 168, max(barDPI, 96), items, -1, -3, func(choice int) {
+	showPopup(0, anchor, 168, max(bar.dpi, 96), items, -1, -3, func(choice int) {
 		switch choice {
 		case 0:
-			cfg.BarStyle = ""
-			changed()
-			if visible(barWnd) {
-				placeBar(barState)
-				invalidateRect.Call(barWnd, 0, 0)
+			prev := app.cfg
+			app.cfg.BarStyle = ""
+			commitConfig(prev)
+			if visible(bar.hwnd) {
+				placeBar(bar.state)
+				invalidateRect.Call(bar.hwnd, 0, 0)
 			}
 		case 1:
 			closeBar()
@@ -434,11 +464,11 @@ func barMiniMenu() {
 // with a level-driven halo), the status line, the transcript tail and the
 // close/settings icon buttons.
 func paintBar() {
-	c := barCanvas
+	c := bar.canvas
 	if !c.begin() {
 		return
 	}
-	listening := barState.Phase == session.Listening
+	listening := bar.state.Phase == session.Listening
 	var lvl float32
 	if listening {
 		lvl = sampleBarLevel()
@@ -451,20 +481,20 @@ func paintBar() {
 		switch {
 		case listening:
 			phase := float64(0)
-			if !barPulseStart.IsZero() {
-				phase = float64(time.Since(barPulseStart)) / float64(1400*time.Millisecond)
+			if !bar.pulseStart.IsZero() {
+				phase = float64(time.Since(bar.pulseStart)) / float64(1400*time.Millisecond)
 			}
 			breath := float32(0.5 - 0.5*math.Cos(phase*2*math.Pi))
 			energy := min(float32(1), breath*0.35+lvl*0.65)
 			bg, fg = th.accent.mix(th.accentHover, energy*0.55), th.onAccent
-			if barPressed == hitMic && barHover == hitMic {
+			if bar.pressed == hitMic && bar.hover == hitMic {
 				bg = th.accentPressed
-			} else if barHover == hitMic {
+			} else if bar.hover == hitMic {
 				bg = th.accentHover
 			}
-		case barPressed == hitMic && barHover == hitMic:
+		case bar.pressed == hitMic && bar.hover == hitMic:
 			bg = th.flyout.mix(th.pressed, 0.5)
-		case barHover == hitMic:
+		case bar.hover == hitMic:
 			bg = th.flyout.mix(th.hover, 0.5)
 		}
 		c.fill(box, r, bg)
@@ -472,9 +502,9 @@ func paintBar() {
 			c.stroke(box.inset(0.5), r-0.5, 1.5, th.onAccent.alpha(0.25+lvl*0.55))
 		} else if !listening {
 			border := th.controlBorder
-			if barState.Phase == session.Connecting || barState.Phase == session.Finishing {
+			if bar.state.Phase == session.Connecting || bar.state.Phase == session.Finishing {
 				border = th.accent
-			} else if barHover == hitMic {
+			} else if bar.hover == hitMic {
 				border = th.controlHoverBorder
 			}
 			c.stroke(box.inset(0.5), r-0.5, 1, border)
@@ -484,16 +514,16 @@ func paintBar() {
 		return
 	}
 	c.clear(th.flyout)
-	hotkey := desktop.HotkeyName(cfg.Hotkey)
-	mic, glyph, status := th.control, th.text, barState.Message
+	hotkey := desktop.HotkeyName(app.cfg.Hotkey)
+	mic, glyph, status := th.control, th.text, bar.state.Message
 	mc := barMicCenter()
-	switch barState.Phase {
+	switch bar.state.Phase {
 	case session.Connecting:
 		status = "正在连接…"
 	case session.Listening:
 		phase := float64(0)
-		if !barPulseStart.IsZero() {
-			phase = float64(time.Since(barPulseStart)) / float64(1400*time.Millisecond)
+		if !bar.pulseStart.IsZero() {
+			phase = float64(time.Since(bar.pulseStart)) / float64(1400*time.Millisecond)
 		}
 		breath := float32(0.5 - 0.5*math.Cos(phase*2*math.Pi))
 		wave := float32(phase - math.Floor(phase))
@@ -502,7 +532,7 @@ func paintBar() {
 		c.circle(float32(mc.X), float32(mc.Y), 17+breath*2.5+lvl*5.5, th.accent.alpha(0.10+breath*0.12+lvl*0.24))
 		mic, glyph = th.accent.alpha(0.84+min(float32(0.16), breath*0.08+lvl*0.12)), th.onAccent
 		status = "聆听中 · " + hotkey + " 完成，其他键停止"
-		if cfg.EchoCancelEnabled() && audio.AECFallback() {
+		if app.cfg.EchoCancelEnabled() && audio.AECFallback() {
 			status += "（回声消除已回退）"
 		}
 	case session.Finishing:
@@ -514,16 +544,16 @@ func paintBar() {
 	}
 	if listening {
 		switch {
-		case barPressed == hitMic && barHover == hitMic:
+		case bar.pressed == hitMic && bar.hover == hitMic:
 			mic = th.accentPressed
-		case barHover == hitMic:
+		case bar.hover == hitMic:
 			mic = th.accentHover
 		}
 	} else {
 		switch {
-		case barPressed == hitMic && barHover == hitMic:
+		case bar.pressed == hitMic && bar.hover == hitMic:
 			mic = th.pressed
-		case barHover == hitMic:
+		case bar.hover == hitMic:
 			mic = th.hover
 		}
 	}
@@ -531,9 +561,9 @@ func paintBar() {
 	c.fill(micBox, 17, mic)
 	if !listening {
 		border := th.controlBorder
-		if barState.Phase == session.Connecting || barState.Phase == session.Finishing {
+		if bar.state.Phase == session.Connecting || bar.state.Phase == session.Finishing {
 			border = th.accent
-		} else if barHover == hitMic {
+		} else if bar.hover == hitMic {
 			border = th.controlHoverBorder
 		}
 		c.stroke(micBox.inset(0.5), 16.5, 1, border)
@@ -547,9 +577,9 @@ func paintBar() {
 		glyph string
 	}{{hitClose, closeBox, "\ue711"}, {hitSettings, settingsBox, "\ue713"}} {
 		r := rectF{float32(b.box.Min.X), float32(b.box.Min.Y), float32(b.box.Max.X), float32(b.box.Max.Y)}
-		if barHover == b.hit {
+		if bar.hover == b.hit {
 			bg := th.itemHover
-			if barPressed == b.hit {
+			if bar.pressed == b.hit {
 				bg = th.itemPressed
 			}
 			c.fill(r, 4, bg)
@@ -557,18 +587,18 @@ func paintBar() {
 		c.text(b.glyph, r, textFont{size: 11.5, icon: true, align: 2, middle: true}, th.subtle)
 	}
 
-	textR := float32(barCurW - 62)
+	textR := float32(bar.curW - 62)
 	c.text(status, rectF{52, 5, textR, 20}, textFont{size: 11, middle: true}, th.subtle)
-	text, color := barText, th.text
-	if text == "" && barState.Phase != session.Idle {
+	text, color := bar.text, th.text
+	if text == "" && bar.state.Phase != session.Idle {
 		text, color = "请开始说话…", th.disabled
 	}
-	box, f := rectF{52, 21, textR, float32(barCurH - 5)}, textFont{size: 13.5, wrap: true, clipped: true}
-	if text != barTailSrc || box.width() != barTailW || box.height() != barTailH {
-		barTailSrc, barTailW, barTailH = text, box.width(), box.height()
-		barTailFitted = tailFitting(text, box, f)
+	box, f := rectF{52, 21, textR, float32(bar.curH - 5)}, textFont{size: 13.5, wrap: true, clipped: true}
+	if text != bar.tailSrc || box.width() != bar.tailW || box.height() != bar.tailH {
+		bar.tailSrc, bar.tailW, bar.tailH = text, box.width(), box.height()
+		bar.tailFitted = tailFitting(text, box, f)
 	}
-	c.text(barTailFitted, box, f, color)
+	c.text(bar.tailFitted, box, f, color)
 	c.end()
 }
 
@@ -580,13 +610,13 @@ func barProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		var origin point
 		clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&origin)))
 		cx, cy := loword(lParam)-origin.X, hiword(lParam)-origin.Y
-		if barResizeEdge != 0 || barEdge(cx, cy) != 0 || barHit(cx, cy) != hitNone {
+		if bar.resizeEdge != 0 || barEdge(cx, cy) != 0 || barHit(cx, cy) != hitNone {
 			return 1 // HTCLIENT
 		}
 		return 2 // HTCAPTION: drag the bar from anywhere else.
 	case wmSetCursor:
 		if loword(lParam) == 1 { // HTCLIENT
-			edge := barResizeEdge
+			edge := bar.resizeEdge
 			if edge == 0 {
 				var p, origin point
 				getCursorPos.Call(uintptr(unsafe.Pointer(&p)))
@@ -603,115 +633,115 @@ func barProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		invalidateRect.Call(hwnd, 0, 0)
 		return 0
 	case wmMouseMove:
-		if barMiniPressed {
+		if bar.miniPressed {
 			var cur point
 			getCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
-			dx, dy := cur.X-barMiniDragStartPt.X, cur.Y-barMiniDragStartPt.Y
+			dx, dy := cur.X-bar.miniDragStartPt.X, cur.Y-bar.miniDragStartPt.Y
 			thresh := max(int32(4), px(4))
-			if !barMiniDragging && (dx*dx+dy*dy >= thresh*thresh) {
-				barMiniDragging = true
-				barPressed = hitNone
-				barUserMoved = true
+			if !bar.miniDragging && (dx*dx+dy*dy >= thresh*thresh) {
+				bar.miniDragging = true
+				bar.pressed = hitNone
+				bar.userMoved = true
 				invalidateRect.Call(hwnd, 0, 0)
 			}
-			if barMiniDragging {
-				setWindowPos.Call(hwnd, 0, uintptr(barMiniWinStartPt.X+dx), uintptr(barMiniWinStartPt.Y+dy), 0, 0, 0x1|0x4|0x10) // NOSIZE | NOZORDER | NOACTIVATE
+			if bar.miniDragging {
+				setWindowPos.Call(hwnd, 0, uintptr(bar.miniWinStartPt.X+dx), uintptr(bar.miniWinStartPt.Y+dy), 0, 0, 0x1|0x4|0x10) // NOSIZE | NOZORDER | NOACTIVATE
 			}
 			return 0
 		}
-		if barResizeEdge != 0 {
+		if bar.resizeEdge != 0 {
 			var cur point
 			getCursorPos.Call(uintptr(unsafe.Pointer(&cur)))
-			dx, dy := cur.X-barResizeStartPt.X, cur.Y-barResizeStartPt.Y
-			r := barResizeStartRect
+			dx, dy := cur.X-bar.resizeStartPt.X, cur.Y-bar.resizeStartPt.Y
+			r := bar.resizeStartRect
 			minW, maxW := px(barMinW), px(barMaxW)
 			minH, maxH := px(barMinH), px(barMaxH)
-			if barResizeEdge&edgeLeft != 0 {
-				r.Left = min(r.Right-minW, max(r.Right-maxW, barResizeStartRect.Left+dx))
+			if bar.resizeEdge&edgeLeft != 0 {
+				r.Left = min(r.Right-minW, max(r.Right-maxW, bar.resizeStartRect.Left+dx))
 			}
-			if barResizeEdge&edgeRight != 0 {
-				r.Right = max(r.Left+minW, min(r.Left+maxW, barResizeStartRect.Right+dx))
+			if bar.resizeEdge&edgeRight != 0 {
+				r.Right = max(r.Left+minW, min(r.Left+maxW, bar.resizeStartRect.Right+dx))
 			}
-			if barResizeEdge&edgeTop != 0 {
-				r.Top = min(r.Bottom-minH, max(r.Bottom-maxH, barResizeStartRect.Top+dy))
+			if bar.resizeEdge&edgeTop != 0 {
+				r.Top = min(r.Bottom-minH, max(r.Bottom-maxH, bar.resizeStartRect.Top+dy))
 			}
-			if barResizeEdge&edgeBottom != 0 {
-				r.Bottom = max(r.Top+minH, min(r.Top+maxH, barResizeStartRect.Bottom+dy))
+			if bar.resizeEdge&edgeBottom != 0 {
+				r.Bottom = max(r.Top+minH, min(r.Top+maxH, bar.resizeStartRect.Bottom+dy))
 			}
-			barCurW, barCurH = clampBarSize(
-				int(math.Round(float64(r.Right-r.Left)*96/float64(barDPI))),
-				int(math.Round(float64(r.Bottom-r.Top)*96/float64(barDPI))),
+			bar.curW, bar.curH = clampBarSize(
+				int(math.Round(float64(r.Right-r.Left)*96/float64(bar.dpi))),
+				int(math.Round(float64(r.Bottom-r.Top)*96/float64(bar.dpi))),
 			)
 			setWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0x4|0x10) // NOZORDER | NOACTIVATE
 			invalidateRect.Call(hwnd, 0, 0)
 			return 0
 		}
-		if hit := barHit(loword(lParam), hiword(lParam)); hit != barHover {
-			barHover = hit
+		if hit := barHit(loword(lParam), hiword(lParam)); hit != bar.hover {
+			bar.hover = hit
 			invalidateRect.Call(hwnd, 0, 0)
 			trackMouseLeave(hwnd)
 		}
 		return 0
 	case wmMouseLeave:
-		if barResizeEdge == 0 && !barMiniPressed {
-			barHover = hitNone
-			barPressed = hitNone
+		if bar.resizeEdge == 0 && !bar.miniPressed {
+			bar.hover = hitNone
+			bar.pressed = hitNone
 			invalidateRect.Call(hwnd, 0, 0)
 		}
 		return 0
 	case wmLButtonDown:
 		x, y := loword(lParam), hiword(lParam)
 		if barMini() {
-			barMiniPressed = true
-			barMiniDragging = false
-			barPressed = hitMic
-			getCursorPos.Call(uintptr(unsafe.Pointer(&barMiniDragStartPt)))
+			bar.miniPressed = true
+			bar.miniDragging = false
+			bar.pressed = hitMic
+			getCursorPos.Call(uintptr(unsafe.Pointer(&bar.miniDragStartPt)))
 			var wr windows.Rect
 			getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr)))
-			barMiniWinStartPt = point{X: wr.Left, Y: wr.Top}
+			bar.miniWinStartPt = point{X: wr.Left, Y: wr.Top}
 			setCapture.Call(hwnd)
 			invalidateRect.Call(hwnd, 0, 0)
 			return 0
 		}
 		if edge := barEdge(x, y); edge != 0 {
-			barResizeEdge = edge
-			barHover, barPressed = hitNone, hitNone
-			getCursorPos.Call(uintptr(unsafe.Pointer(&barResizeStartPt)))
-			getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&barResizeStartRect)))
+			bar.resizeEdge = edge
+			bar.hover, bar.pressed = hitNone, hitNone
+			getCursorPos.Call(uintptr(unsafe.Pointer(&bar.resizeStartPt)))
+			getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&bar.resizeStartRect)))
 			setCapture.Call(hwnd)
 			invalidateRect.Call(hwnd, 0, 0)
 			return 0
 		}
-		barPressed = barHit(x, y)
+		bar.pressed = barHit(x, y)
 		invalidateRect.Call(hwnd, 0, 0)
 		return 0
 	case wmLButtonUp:
-		if barMiniPressed {
-			dragged := barMiniDragging
-			barMiniPressed = false
-			barMiniDragging = false
-			barPressed = hitNone
+		if bar.miniPressed {
+			dragged := bar.miniDragging
+			bar.miniPressed = false
+			bar.miniDragging = false
+			bar.pressed = hitNone
 			releaseCapture.Call()
 			invalidateRect.Call(hwnd, 0, 0)
 			if !dragged {
-				go opts.Toggle()
+				go app.opts.Toggle()
 			}
 			return 0
 		}
-		if barResizeEdge != 0 {
+		if bar.resizeEdge != 0 {
 			finishBarResize(true)
 			return 0
 		}
 		hit := barHit(loword(lParam), hiword(lParam))
-		pressed := barPressed
-		barPressed = hitNone
+		pressed := bar.pressed
+		bar.pressed = hitNone
 		invalidateRect.Call(hwnd, 0, 0)
 		if hit != pressed || hit == hitNone {
 			return 0
 		}
 		switch hit {
 		case hitMic:
-			go opts.Toggle()
+			go app.opts.Toggle()
 		case hitSettings, hitClose:
 			// Both end the dictation and put the bar away; opening settings
 			// would take the focus from the text field anyway.
@@ -727,36 +757,36 @@ func barProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 	case wmCaptureChanged:
-		if barMiniPressed {
-			barMiniPressed = false
-			barMiniDragging = false
-			barPressed = hitNone
+		if bar.miniPressed {
+			bar.miniPressed = false
+			bar.miniDragging = false
+			bar.pressed = hitNone
 			invalidateRect.Call(hwnd, 0, 0)
 		}
 		finishBarResize(false)
 		return 0
 	case wmExitSizeMove:
-		barUserMoved = true
+		bar.userMoved = true
 		return 0
 	case wmTimer:
 		switch wParam {
 		case hideTimer:
 			killTimer.Call(hwnd, hideTimer)
-			if barState.Phase == session.Idle && barHover == hitNone && barResizeEdge == 0 {
+			if bar.state.Phase == session.Idle && bar.hover == hitNone && bar.resizeEdge == 0 {
 				hideBar()
-			} else if barState.Phase == session.Idle {
-				delay := cfg.HideDelayMs()
+			} else if bar.state.Phase == session.Idle {
+				delay := app.cfg.HideDelayMs()
 				if delay == 0 {
 					delay = 500
 				}
 				setTimer.Call(hwnd, hideTimer, delay, 0)
 			}
 		case pulseTimer:
-			if barState.Phase == session.Listening {
+			if bar.state.Phase == session.Listening {
 				invalidateRect.Call(hwnd, 0, 0)
 			} else {
 				killTimer.Call(hwnd, pulseTimer)
-				barPulseStart = time.Time{}
+				bar.pulseStart = time.Time{}
 			}
 		}
 		return 0
@@ -767,6 +797,9 @@ func barProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		beginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		paintBar()
 		endPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		return 0
+	case wmDestroy:
+		unhookBarForeground()
 		return 0
 	}
 	return defProc(hwnd, message, wParam, lParam)

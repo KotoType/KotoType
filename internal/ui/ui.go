@@ -18,9 +18,10 @@ const aboutURL = "https://github.com/KotoType/KotoType"
 type Options struct {
 	Version   string // Shown in the About entries.
 	Config    config.Config
-	OnChange  func(config.Config) // A setting changed; called on the UI thread.
-	Toggle    func()              // Start dictation into the focused field, or finish it.
-	Stop      func()              // Abort dictation.
+	LoadError string                    // Non-empty when config.Load failed at startup.
+	OnChange  func(config.Config) error // A setting changed; called on the UI thread.
+	Toggle    func()                    // Start dictation into the focused field, or finish it.
+	Stop      func()                    // Abort dictation.
 	Devices   func() ([]audio.Device, error)
 	Providers func() []provider.Info // Discovers installed external ASR provider plugins.
 	// Test recognizes with cfg into the settings window only.

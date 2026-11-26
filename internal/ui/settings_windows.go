@@ -28,19 +28,21 @@ import (
 // settings_paint_windows.go.
 
 const (
-	settingsStyle = wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren
-	settingsW     = 780 // Client width in 96-DPI DIPs.
+	settingsStyle   = wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren
+	settingsW       = 780 // Client width in 96-DPI DIPs.
+	maxFieldEditLen = 8192
 
 	idTestEdit      = 200
 	idFieldEditBase = 300
 
-	ctrlNone         = -1
-	ctrlTipInstall   = 100
-	ctrlTipUninstall = 101
-	ctrlTest         = 102
-	ctrlAbout        = 103
-	ctrlCfgLoc       = 104
-	ctrlCfgDir       = 105
+	ctrlNone             = -1
+	ctrlTipInstall       = 100
+	ctrlTipUninstall     = 101
+	ctrlTest             = 102
+	ctrlAbout            = 103
+	ctrlCfgLoc           = 104
+	ctrlCfgDir           = 105
+	ctrlRefreshProviders = 106
 )
 
 type settingsRow struct {
@@ -51,6 +53,7 @@ type settingsRow struct {
 	enabled     bool
 	editWnd     uintptr
 	editFocused bool
+	editDirty   bool
 }
 
 type cardGroup struct {
@@ -73,21 +76,22 @@ type settingsState struct {
 	rows      []settingsRow
 	cards     []cardGroup
 
-	cfgRowRect  rectF
-	cfgLocRect  rectF
-	cfgDirRect  rectF
-	tipCardRect rectF
-	tipTitleY   float32
-	tipInstRect rectF
-	tipUninRect rectF
-	testTitleY  float32
-	testCardR   rectF
-	testBtnRect rectF
-	testStatR   rectF
-	testLvlRect rectF
-	testBoxRect rectF
-	footerY     float32
-	aboutRect   rectF
+	provRefreshRect rectF
+	cfgRowRect      rectF
+	cfgLocRect      rectF
+	cfgDirRect      rectF
+	tipCardRect     rectF
+	tipTitleY       float32
+	tipInstRect     rectF
+	tipUninRect     rectF
+	testTitleY      float32
+	testCardR       rectF
+	testBtnRect     rectF
+	testStatR       rectF
+	testLvlRect     rectF
+	testBoxRect     rectF
+	footerY         float32
+	aboutRect       rectF
 
 	hover     int
 	pressed   int
@@ -114,6 +118,7 @@ type settingsState struct {
 	testEditFocused bool
 
 	editSyncing bool
+	saveError   string
 }
 
 var (
@@ -163,10 +168,9 @@ func layoutTestEdit() {
 	oldFont := settings.testEditFont
 	// Negative height sets character height in pixels at current DPI.
 	h := -int32(math.Round(13.5 * float64(settings.dpi) / 96))
-	settings.testEditFont, _, _ = createFont.Call(uintptr(h), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(str("Microsoft YaHei UI"))))
-	sendMessage.Call(settings.testEditWnd, wmSetFont, settings.testEditFont, 1)
-	if oldFont != 0 {
-		deleteObject.Call(oldFont)
+	if newFont, _, _ := createFont.Call(uintptr(h), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(str("Microsoft YaHei UI")))); newFont != 0 {
+		settings.testEditFont = newFont
+		sendMessage.Call(settings.testEditWnd, wmSetFont, settings.testEditFont, 1)
 	}
 	inner := settings.testBoxRect.inset(8)
 	scale := func(v float32) uintptr { return uintptr(int32(math.Round(float64(v) * float64(settings.dpi) / 96))) }
@@ -177,11 +181,16 @@ func layoutTestEdit() {
 		if wnd == 0 {
 			continue
 		}
-		sendMessage.Call(wnd, wmSetFont, settings.testEditFont, 1)
+		if settings.testEditFont != 0 {
+			sendMessage.Call(wnd, wmSetFont, settings.testEditFont, 1)
+		}
 		b := settings.rows[i].box
 		// Vertically centre the single-line EDIT inside the 30-DIP rounded box.
 		top := b.T + (b.height()-lineH)/2
 		moveWindow.Call(wnd, scale(b.L+6), scale(top), scale(b.width()-12), scale(lineH), 1)
+	}
+	if oldFont != 0 && oldFont != settings.testEditFont {
+		deleteObject.Call(oldFont)
 	}
 }
 
@@ -189,17 +198,78 @@ func syncFieldEditText(i int, force bool) {
 	if i < 0 || i >= len(settings.rows) || settings.rows[i].editWnd == 0 {
 		return
 	}
-	if !force && settings.rows[i].editFocused {
+	if !force && (settings.rows[i].editFocused || settings.rows[i].editDirty) {
 		return
 	}
 	f := settings.form[i]
-	v := strings.TrimSpace(f.get(&cfg))
+	v := strings.TrimSpace(f.get(&app.cfg))
 	if v == "" && f.fallback != "" {
 		v = f.fallback
 	}
 	settings.editSyncing = true
 	setWindowText.Call(settings.rows[i].editWnd, uintptr(unsafe.Pointer(str(v))))
 	settings.editSyncing = false
+	settings.rows[i].editDirty = false
+}
+
+func readEditText(hwnd uintptr) string {
+	n, _, _ := getWindowTextLength.Call(hwnd)
+	if n == 0 {
+		return ""
+	}
+	if n > maxFieldEditLen {
+		n = maxFieldEditLen
+	}
+	buf := make([]uint16, n+1)
+	got, _, _ := getWindowText.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if got > n {
+		got = n
+	}
+	return strings.TrimSpace(windows.UTF16ToString(buf[:got]))
+}
+
+func applyFieldEdit(rowIdx int) bool {
+	if rowIdx < 0 || rowIdx >= len(settings.rows) || !settings.rows[rowIdx].editDirty {
+		return false
+	}
+	settings.rows[rowIdx].editDirty = false
+	wnd := settings.rows[rowIdx].editWnd
+	if wnd == 0 || rowIdx >= len(settings.form) || !settings.form[rowIdx].kind.isEdit() {
+		return false
+	}
+	f := settings.form[rowIdx]
+	raw := readEditText(wnd)
+	if f.kind == fieldNumber && raw != "" {
+		sec, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 || sec > 3600 {
+			return false
+		}
+	}
+	if raw == strings.TrimSpace(f.get(&app.cfg)) {
+		return false
+	}
+	f.set(&app.cfg, raw)
+	return true
+}
+
+func flushFieldEdit(rowIdx int) {
+	prev := app.cfg
+	if applyFieldEdit(rowIdx) {
+		commitConfig(prev)
+	}
+}
+
+func flushAllFieldEdits() {
+	prev := app.cfg
+	dirty := false
+	for i := range settings.rows {
+		if applyFieldEdit(i) {
+			dirty = true
+		}
+	}
+	if dirty {
+		commitConfig(prev)
+	}
 }
 
 func syncFormSelections() {
@@ -221,7 +291,7 @@ func createFieldEdit(rowIdx int, f field) uintptr {
 		style |= 0x20 // ES_PASSWORD
 	}
 	wnd, _, _ := createWindow.Call(wsExLayered, uintptr(unsafe.Pointer(str("EDIT"))), 0, style,
-		0, 0, 0, 0, settings.hwnd, uintptr(idFieldEditBase+rowIdx), instance, 0)
+		0, 0, 0, 0, settings.hwnd, uintptr(idFieldEditBase+rowIdx), app.instance, 0)
 	if wnd != 0 {
 		setLayeredAttr.Call(wnd, 0, 255, 2) // LWA_ALPHA = 255 (fully opaque over Mica)
 		if f.placeholder != "" {
@@ -254,7 +324,7 @@ func isFieldEditWnd(hwnd uintptr) bool {
 
 func buildFormRows() {
 	destroyFieldEdits()
-	settings.form = settingsFields(opts.Devices, settings.providers, &cfg)
+	settings.form = settingsFields(app.opts.Devices, settings.providers, &app.cfg)
 	settings.rows = make([]settingsRow, len(settings.form))
 	for i, f := range settings.form {
 		switch {
@@ -277,6 +347,7 @@ func buildFormRows() {
 }
 
 func rebuildSettingsForm() {
+	flushAllFieldEdits()
 	closePopup()
 	cancelRecording()
 	buildFormRows()
@@ -294,11 +365,14 @@ func rebuildSettingsForm() {
 }
 
 func providersEqual(a, b []provider.Info) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
 	return reflect.DeepEqual(a, b)
 }
 
 func reloadProvidersAsync() {
-	if opts.Providers == nil {
+	if app.opts.Providers == nil {
 		return
 	}
 	shared.Lock()
@@ -309,13 +383,13 @@ func reloadProvidersAsync() {
 	shared.providersLoading = true
 	shared.Unlock()
 	go func() {
-		list := opts.Providers()
+		list := app.opts.Providers()
 		shared.Lock()
 		shared.providers = list
 		shared.providersLoading = false
 		shared.Unlock()
-		if mainWnd != 0 {
-			postMessage.Call(mainWnd, wmProviders, 0, 0)
+		if app.mainWnd != 0 {
+			postMessage.Call(app.mainWnd, wmProviders, 0, 0)
 		}
 	}()
 }
@@ -327,17 +401,22 @@ func providersLoaded() {
 	if !providersEqual(latest, settings.providers) {
 		settings.providers = latest
 		rebuildSettingsForm()
+		return
+	}
+	if visible(settings.hwnd) {
+		invalidateRect.Call(settings.hwnd, 0, 0)
 	}
 }
 
 func createSettings() {
 	shared.choices = map[string][]config.Choice{}
+	settings.saveError = app.opts.LoadError
 	settings.hwnd, _, _ = createWindow.Call(0, uintptr(unsafe.Pointer(str("KotoTypeSettings"))), uintptr(unsafe.Pointer(str("KotoType 设置"))), settingsStyle,
-		0x80000000, 0x80000000, 0, 0, 0, 0, instance, 0) // CW_USEDEFAULT
+		0x80000000, 0x80000000, 0, 0, 0, 0, app.instance, 0) // CW_USEDEFAULT
 	// WS_EX_LAYERED gives the child EDIT its own opaque DWM surface so GDI's
 	// zero alpha bytes do not turn text, caret and selection transparent over Mica.
 	settings.testEditWnd, _, _ = createWindow.Call(wsExLayered, uintptr(unsafe.Pointer(str("EDIT"))), 0, wsChild|wsVisible|wsVScroll|0x4|0x40|0x1000, // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
-		0, 0, 0, 0, settings.hwnd, idTestEdit, instance, 0)
+		0, 0, 0, 0, settings.hwnd, idTestEdit, app.instance, 0)
 	setLayeredAttr.Call(settings.testEditWnd, 0, 255, 2) // LWA_ALPHA = 255 (fully opaque)
 	updateTestEditTheme()
 	buildFormRows()
@@ -398,7 +477,7 @@ func showSettings() {
 
 // fill updates field i's choice list and active selection.
 func fill(i int, choices []config.Choice) {
-	settings.rows[i].shown, settings.rows[i].selected = settings.form[i].options(choices, settings.form[i].get(&cfg))
+	settings.rows[i].shown, settings.rows[i].selected = settings.form[i].options(choices, settings.form[i].get(&app.cfg))
 	if visible(settings.hwnd) {
 		invalidateRect.Call(settings.hwnd, 0, 0)
 	}
@@ -419,10 +498,10 @@ func reloadChoices() {
 				shared.status = "读取" + label + "列表失败：" + err.Error()
 			}
 			shared.Unlock()
-			if mainWnd != 0 {
-				postMessage.Call(mainWnd, wmChoices, 0, 0)
+			if app.mainWnd != 0 {
+				postMessage.Call(app.mainWnd, wmChoices, 0, 0)
 				if err != nil {
-					postMessage.Call(mainWnd, wmTestRefresh, 0, 0)
+					postMessage.Call(app.mainWnd, wmTestRefresh, 0, 0)
 				}
 			}
 		}()
@@ -440,8 +519,8 @@ func recordHotkey(i int) {
 		shared.Lock()
 		shared.hotkey = value
 		shared.Unlock()
-		if mainWnd != 0 {
-			postMessage.Call(mainWnd, wmHotkey, 0, 0)
+		if app.mainWnd != 0 {
+			postMessage.Call(app.mainWnd, wmHotkey, 0, 0)
 		}
 	})
 }
@@ -466,20 +545,43 @@ func hotkeyRecorded() {
 	value := shared.hotkey
 	shared.Unlock()
 	if value != "" && i < len(settings.form) {
-		settings.form[i].set(&cfg, value)
-		changed()
+		prev := app.cfg
+		settings.form[i].set(&app.cfg, value)
+		commitConfig(prev)
 	}
 	invalidateRect.Call(settings.hwnd, 0, 0)
 }
 
-func changed() {
+func saveConfig() {
+	if app.opts.OnChange == nil {
+		return
+	}
+	if err := app.opts.OnChange(app.cfg); err != nil {
+		settings.saveError = "保存失败：" + err.Error()
+	} else {
+		settings.saveError = ""
+	}
+}
+
+func commitConfig(prev config.Config) {
 	refreshEnabled()
 	syncFormSelections()
-	syncBarStyle()
-	opts.OnChange(cfg)
-	tray(1) // NIM_MODIFY
-	invalidateRect.Call(barWnd, 0, 0)
-	invalidateRect.Call(settings.hwnd, 0, 0)
+	if app.cfg.BarStyle != prev.BarStyle {
+		syncBarStyle()
+		if visible(bar.hwnd) {
+			invalidateRect.Call(bar.hwnd, 0, 0)
+		}
+	}
+	saveConfig()
+	if app.cfg.Hotkey != prev.Hotkey {
+		tray(1) // NIM_MODIFY
+		if visible(bar.hwnd) {
+			invalidateRect.Call(bar.hwnd, 0, 0)
+		}
+	}
+	if visible(settings.hwnd) {
+		invalidateRect.Call(settings.hwnd, 0, 0)
+	}
 }
 
 func choicesLoaded() {
@@ -498,7 +600,7 @@ func choicesLoaded() {
 			continue
 		}
 		// Avoid closing a drop-down the user is currently browsing.
-		if visible(popupWnd) && popupTag == i {
+		if visible(popup.hwnd) && popup.tag == i {
 			continue
 		}
 		fill(i, choices)
@@ -507,7 +609,7 @@ func choicesLoaded() {
 
 func refreshEnabled() {
 	for i, f := range settings.form {
-		settings.rows[i].enabled = f.enabled == nil || f.enabled(&cfg)
+		settings.rows[i].enabled = f.enabled == nil || f.enabled(&app.cfg)
 	}
 }
 
@@ -570,13 +672,14 @@ func runTip(arg string) {
 			shared.tipFail = err.Error()
 		}
 		shared.Unlock()
-		if mainWnd != 0 {
-			postMessage.Call(mainWnd, wmTipDone, 0, 0)
+		if app.mainWnd != 0 {
+			postMessage.Call(app.mainWnd, wmTipDone, 0, 0)
 		}
 	}()
 }
 
 func startTest() {
+	flushAllFieldEdits()
 	ctx, cancel := context.WithCancel(context.Background())
 	settings.testCancel = cancel
 	shared.Lock()
@@ -587,13 +690,13 @@ func startTest() {
 		shared.Lock()
 		change()
 		shared.Unlock()
-		if mainWnd != 0 {
-			postMessage.Call(mainWnd, wmTestRefresh, 0, 0)
+		if app.mainWnd != 0 {
+			postMessage.Call(app.mainWnd, wmTestRefresh, 0, 0)
 		}
 	}
-	snapCfg := cfg
+	snapCfg := app.cfg
 	go func() {
-		err := opts.Test(ctx, snapCfg, func(text string) {
+		err := app.opts.Test(ctx, snapCfg, func(text string) {
 			post(func() { shared.text = text })
 		}, func(level float64) {
 			status := "正在聆听，请说话…"
@@ -638,6 +741,7 @@ func refreshTest() {
 }
 
 func openConfigLocationPopup() {
+	flushAllFieldEdits()
 	locs := []struct {
 		value string
 		label string
@@ -668,7 +772,7 @@ func openConfigLocationPopup() {
 		if target == config.CurrentLocation() {
 			return
 		}
-		err := config.Move(target, cfg, false)
+		err := config.Move(target, app.cfg, false)
 		if errors.Is(err, config.ErrExists) {
 			dst, _ := config.PathFor(target)
 			msg := "目标位置已存在配置文件：\n\n" + dst + "\n\n是否用当前配置覆盖它？"
@@ -676,7 +780,7 @@ func openConfigLocationPopup() {
 			if ans != 6 {                                                                                                                        // IDYES
 				return
 			}
-			err = config.Move(target, cfg, true)
+			err = config.Move(target, app.cfg, true)
 		}
 		if err != nil {
 			messageBox.Call(settings.hwnd, uintptr(unsafe.Pointer(str("移动配置文件失败："+err.Error()))), uintptr(unsafe.Pointer(str("KotoType"))), 0x10) // MB_ICONERROR
@@ -716,10 +820,11 @@ func openFieldPopup(i int) {
 	anchor := windows.Rect{Left: tl.X, Top: tl.Y, Right: br.X, Bottom: br.Y}
 	showPopup(settings.hwnd, anchor, b.width(), settings.dpi, items, settings.rows[i].selected, i, func(sel int) {
 		if sel >= 0 && sel < len(settings.rows[i].shown) {
+			prev := app.cfg
 			settings.rows[i].selected = sel
-			settings.form[i].set(&cfg, settings.rows[i].shown[sel].Value)
+			settings.form[i].set(&app.cfg, settings.rows[i].shown[sel].Value)
 			rebuilds := settings.form[i].rebuilds
-			changed()
+			commitConfig(prev)
 			if rebuilds {
 				rebuildSettingsForm()
 			}
@@ -736,15 +841,18 @@ func activateControl(id int) {
 		case fieldHotkey:
 			recordHotkey(id)
 		case fieldToggle:
+			prev := app.cfg
 			next := f.onValue
-			if f.get(&cfg) == f.onValue {
+			if f.get(&app.cfg) == f.onValue {
 				next = f.offValue
 			}
-			f.set(&cfg, next)
-			changed()
+			f.set(&app.cfg, next)
+			commitConfig(prev)
 		default:
 			openFieldPopup(id)
 		}
+	case id == ctrlRefreshProviders:
+		reloadProvidersAsync()
 	case id == ctrlCfgLoc:
 		openConfigLocationPopup()
 	case id == ctrlCfgDir:
@@ -798,27 +906,14 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 				invalidateRect.Call(hwnd, 0, 0)
 			case 0x0200: // EN_KILLFOCUS
 				settings.rows[rowIdx].editFocused = false
+				flushFieldEdit(rowIdx)
 				syncFieldEditText(rowIdx, true)
 				invalidateRect.Call(hwnd, 0, 0)
 			case 0x0300: // EN_CHANGE
 				if settings.editSyncing {
 					return 0
 				}
-				var buf [512]uint16
-				n, _, _ := getWindowText.Call(settings.rows[rowIdx].editWnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-				raw := strings.TrimSpace(windows.UTF16ToString(buf[:n]))
-				if settings.form[rowIdx].kind == fieldNumber {
-					if raw == "" {
-						settings.form[rowIdx].set(&cfg, "")
-						changed()
-					} else if sec, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(sec) && !math.IsInf(sec, 0) && sec >= 0 && sec <= 3600 {
-						settings.form[rowIdx].set(&cfg, raw)
-						changed()
-					}
-				} else {
-					settings.form[rowIdx].set(&cfg, raw)
-					changed()
-				}
+				settings.rows[rowIdx].editDirty = true
 			}
 			return 0
 		}
@@ -854,8 +949,8 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	case wmLButtonDown:
 		setFocus.Call(hwnd)
 		hit := settingsHit(loword(lParam), hiword(lParam))
-		if visible(popupWnd) {
-			same := hit == popupTag
+		if visible(popup.hwnd) {
+			same := hit == popup.tag
 			closePopup()
 			if same {
 				return 0
@@ -877,13 +972,13 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmMouseWheel:
-		if visible(popupWnd) {
+		if visible(popup.hwnd) {
 			popupScrollWheel(wParam)
 			return 0
 		}
 		return 0
 	case wmKeyDown:
-		if visible(popupWnd) && popupHandleKey(wParam) {
+		if visible(popup.hwnd) && popupHandleKey(wParam) {
 			return 0
 		}
 		if wParam == 0x1b { // VK_ESCAPE
@@ -900,6 +995,7 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		endPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
 	case wmClose:
+		flushAllFieldEdits()
 		cancelRecording()
 		closePopup()
 		stopTest()

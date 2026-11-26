@@ -24,36 +24,43 @@ type popupItem struct {
 	separator bool
 }
 
-var (
-	popupWnd       uintptr
-	popupOwner     uintptr // Non-zero for owned drop-downs so the owner keeps focus.
-	popupCanvas    *canvas
-	popupDPI       int
-	popupItems     []popupItem
-	popupSelected  = -1
-	popupHover     = -1
-	popupPressed   = -1
-	popupScrollY   float32
-	popupContentH  float32
-	popupViewH     float32
-	popupW, popupH float32
-	popupOnSelect  func(int)
-	popupTag       = -1
-)
+type popupState struct {
+	hwnd     uintptr
+	owner    uintptr // Non-zero for owned drop-downs so the owner keeps focus.
+	canvas   *canvas
+	dpi      int
+	items    []popupItem
+	selected int
+	hover    int
+	pressed  int
+	scrollY  float32
+	contentH float32
+	viewH    float32
+	w, h     float32
+	onSelect func(int)
+	tag      int
+}
+
+var popup = popupState{
+	selected: -1,
+	hover:    -1,
+	pressed:  -1,
+	tag:      -1,
+}
 
 func createPopup() {
-	popupWnd, _, _ = createWindow.Call(wsExTopmost|wsExToolWin, uintptr(unsafe.Pointer(str("KotoTypePopup"))), 0, wsPopup,
-		0, 0, 0, 0, 0, 0, instance, 0)
+	popup.hwnd, _, _ = createWindow.Call(wsExTopmost|wsExToolWin, uintptr(unsafe.Pointer(str("KotoTypePopup"))), 0, wsPopup,
+		0, 0, 0, 0, 0, 0, app.instance, 0)
 	round := int32(2) // DWMWCP_ROUND: Windows 11 rounded corners, border and shadow.
-	dwmSetAttribute.Call(popupWnd, 33, uintptr(unsafe.Pointer(&round)), 4)
-	styleFrame(popupWnd, false)
-	popupDPI = 96
-	popupCanvas = newCanvas(popupWnd, popupDPI)
+	dwmSetAttribute.Call(popup.hwnd, 33, uintptr(unsafe.Pointer(&round)), 4)
+	styleFrame(popup.hwnd, false)
+	popup.dpi = 96
+	popup.canvas = newCanvas(popup.hwnd, popup.dpi)
 }
 
 func popupRowTop(index int) (top, height float32) {
 	y := float32(0)
-	for i, it := range popupItems {
+	for i, it := range popup.items {
 		h := float32(popupRowH)
 		if it.separator {
 			h = popupSepH
@@ -67,23 +74,23 @@ func popupRowTop(index int) (top, height float32) {
 }
 
 func popupMaxScroll() float32 {
-	if popupContentH <= popupViewH {
+	if popup.contentH <= popup.viewH {
 		return 0
 	}
-	return popupContentH - popupViewH
+	return popup.contentH - popup.viewH
 }
 
 func popupEnsureVisible(index int) {
-	if index < 0 || index >= len(popupItems) {
+	if index < 0 || index >= len(popup.items) {
 		return
 	}
 	top, h := popupRowTop(index)
-	if top < popupScrollY {
-		popupScrollY = top
-	} else if top+h > popupScrollY+popupViewH {
-		popupScrollY = top + h - popupViewH
+	if top < popup.scrollY {
+		popup.scrollY = top
+	} else if top+h > popup.scrollY+popup.viewH {
+		popup.scrollY = top + h - popup.viewH
 	}
-	popupScrollY = max(0, min(popupScrollY, popupMaxScroll()))
+	popup.scrollY = max(0, min(popup.scrollY, popupMaxScroll()))
 }
 
 // showPopup opens the Fluent flyout anchored to screen rect anchor. When owner
@@ -93,15 +100,15 @@ func showPopup(owner uintptr, anchor windows.Rect, minW float32, dpi int, items 
 	if len(items) == 0 {
 		return
 	}
-	popupOwner = owner
-	popupItems = items
-	popupSelected = selected
-	popupHover = -1
-	popupPressed = -1
-	popupOnSelect = onSelect
-	popupTag = tag
-	popupDPI = max(dpi, 96)
-	popupCanvas.setDPI(popupDPI)
+	popup.owner = owner
+	popup.items = items
+	popup.selected = selected
+	popup.hover = -1
+	popup.pressed = -1
+	popup.onSelect = onSelect
+	popup.tag = tag
+	popup.dpi = max(dpi, 96)
+	popup.canvas.setDPI(popup.dpi)
 
 	hasIcon := false
 	for _, it := range items {
@@ -129,28 +136,28 @@ func showPopup(owner uintptr, anchor windows.Rect, minW float32, dpi int, items 
 		}
 	}
 	w = float32(math.Ceil(float64(w)))
-	popupContentH = totalH
-	popupViewH = min(totalH, popupMaxH)
-	if popupContentH > popupViewH {
+	popup.contentH = totalH
+	popup.viewH = min(totalH, popupMaxH)
+	if popup.contentH > popup.viewH {
 		w += 10 // Room for the slim scrollbar.
 	}
-	popupW = w
-	popupH = popupViewH + popupPad*2
-	popupScrollY = 0
+	popup.w = w
+	popup.h = popup.viewH + popupPad*2
+	popup.scrollY = 0
 	if selected >= 0 && selected < len(items) {
 		top, h := popupRowTop(selected)
-		popupScrollY = max(0, min(top-(popupViewH-h)/2, popupMaxScroll()))
+		popup.scrollY = max(0, min(top-(popup.viewH-h)/2, popupMaxScroll()))
 	}
 
 	cx := (anchor.Left + anchor.Right) / 2
 	cy := (anchor.Top + anchor.Bottom) / 2
 	monitor, _, _ := monitorFromPoint.Call(uintptr(uint32(cx))|uintptr(uint32(cy))<<32, 2) // MONITOR_DEFAULTTONEAREST
 	work := workArea(monitor)
-	scale := func(v float32) int32 { return int32(math.Round(float64(v) * float64(popupDPI) / 96)) }
-	wPx, hPx := scale(popupW), scale(popupH)
+	scale := func(v float32) int32 { return int32(math.Round(float64(v) * float64(popup.dpi) / 96)) }
+	wPx, hPx := scale(popup.w), scale(popup.h)
 	if maxW := work.Right - work.Left - 16; wPx > maxW && maxW > 120 {
 		wPx = maxW
-		popupW = float32(wPx) * 96 / float32(popupDPI)
+		popup.w = float32(wPx) * 96 / float32(popup.dpi)
 	}
 	gap := scale(4)
 	x := anchor.Left
@@ -161,41 +168,41 @@ func showPopup(owner uintptr, anchor windows.Rect, minW float32, dpi int, items 
 	x = max(work.Left+gap, min(x, work.Right-wPx-gap))
 	y = max(work.Top+gap, min(y, work.Bottom-hPx-gap))
 
-	styleFrame(popupWnd, false)
+	styleFrame(popup.hwnd, false)
 	flags := uintptr(0x40) // SWP_SHOWWINDOW
 	if owner != 0 {
 		flags |= 0x10 // SWP_NOACTIVATE
 	}
-	setWindowPos.Call(popupWnd, ^uintptr(0), uintptr(x), uintptr(y), uintptr(wPx), uintptr(hPx), flags) // HWND_TOPMOST
+	setWindowPos.Call(popup.hwnd, ^uintptr(0), uintptr(x), uintptr(y), uintptr(wPx), uintptr(hPx), flags) // HWND_TOPMOST
 	if owner == 0 {
-		setForeground.Call(popupWnd)
+		setForeground.Call(popup.hwnd)
 	}
-	invalidateRect.Call(popupWnd, 0, 0)
+	invalidateRect.Call(popup.hwnd, 0, 0)
 }
 
 func closePopup() {
-	if !visible(popupWnd) {
+	if !visible(popup.hwnd) {
 		return
 	}
-	owner := popupOwner
-	popupOwner = 0
-	popupTag = -1
-	popupOnSelect = nil
-	showWindow.Call(popupWnd, swHide)
-	popupCanvas.release()
+	owner := popup.owner
+	popup.owner = 0
+	popup.tag = -1
+	popup.onSelect = nil
+	showWindow.Call(popup.hwnd, swHide)
+	popup.canvas.release()
 	if owner != 0 {
 		invalidateRect.Call(owner, 0, 0)
 	}
 }
 
 func popupHit(xPx, yPx int32) int {
-	x, y := popupCanvas.pixels(xPx), popupCanvas.pixels(yPx)
-	if x < popupPad || x >= popupW-popupPad || y < popupPad || y >= popupH-popupPad {
+	x, y := popup.canvas.pixels(xPx), popup.canvas.pixels(yPx)
+	if x < popupPad || x >= popup.w-popupPad || y < popupPad || y >= popup.h-popupPad {
 		return -1
 	}
-	contentY := y - popupPad + popupScrollY
+	contentY := y - popupPad + popup.scrollY
 	cur := float32(0)
-	for i, it := range popupItems {
+	for i, it := range popup.items {
 		h := float32(popupRowH)
 		if it.separator {
 			h = popupSepH
@@ -212,35 +219,35 @@ func popupHit(xPx, yPx int32) int {
 }
 
 func popupMoveSelection(delta int) {
-	if len(popupItems) == 0 {
+	if len(popup.items) == 0 {
 		return
 	}
-	i := popupHover
+	i := popup.hover
 	if i < 0 {
-		if popupSelected >= 0 {
-			i = popupSelected
+		if popup.selected >= 0 {
+			i = popup.selected
 		} else if delta > 0 {
 			i = -1
 		} else {
-			i = len(popupItems)
+			i = len(popup.items)
 		}
 	}
-	for step := 0; step < len(popupItems); step++ {
-		i = (i + delta + len(popupItems)) % len(popupItems)
-		if !popupItems[i].separator {
-			popupHover = i
+	for step := 0; step < len(popup.items); step++ {
+		i = (i + delta + len(popup.items)) % len(popup.items)
+		if !popup.items[i].separator {
+			popup.hover = i
 			popupEnsureVisible(i)
-			invalidateRect.Call(popupWnd, 0, 0)
+			invalidateRect.Call(popup.hwnd, 0, 0)
 			return
 		}
 	}
 }
 
 func popupChoose(index int) {
-	if index < 0 || index >= len(popupItems) || popupItems[index].separator {
+	if index < 0 || index >= len(popup.items) || popup.items[index].separator {
 		return
 	}
-	cb := popupOnSelect
+	cb := popup.onSelect
 	closePopup()
 	if cb != nil {
 		cb(index)
@@ -248,19 +255,19 @@ func popupChoose(index int) {
 }
 
 func paintPopup() {
-	c := popupCanvas
+	c := popup.canvas
 	if !c.begin() {
 		return
 	}
 	c.clear(th.flyout)
-	view := rectF{popupPad, popupPad, popupW - popupPad, popupH - popupPad}
-	hasScroll := popupContentH > popupViewH
+	view := rectF{popupPad, popupPad, popup.w - popupPad, popup.h - popupPad}
+	hasScroll := popup.contentH > popup.viewH
 	rightPad := float32(popupPad)
 	if hasScroll {
 		rightPad += 8
 	}
 	hasIcon := false
-	for _, it := range popupItems {
+	for _, it := range popup.items {
 		if it.icon != "" {
 			hasIcon = true
 			break
@@ -268,27 +275,27 @@ func paintPopup() {
 	}
 
 	c.clip(view)
-	y := float32(popupPad) - popupScrollY
-	for i, it := range popupItems {
+	y := float32(popupPad) - popup.scrollY
+	for i, it := range popup.items {
 		if it.separator {
 			mid := y + popupSepH/2
 			if mid >= view.T-2 && mid <= view.B+2 {
-				c.line(popupPad+8, mid, popupW-rightPad-8, mid, 1, th.divider)
+				c.line(popupPad+8, mid, popup.w-rightPad-8, mid, 1, th.divider)
 			}
 			y += popupSepH
 			continue
 		}
-		rowRect := rectF{popupPad, y, popupW - rightPad, y + popupRowH}
+		rowRect := rectF{popupPad, y, popup.w - rightPad, y + popupRowH}
 		if rowRect.B >= view.T && rowRect.T <= view.B {
 			switch {
-			case i == popupPressed && i == popupHover:
+			case i == popup.pressed && i == popup.hover:
 				c.fill(rowRect, 4, th.itemPressed)
-			case i == popupHover:
+			case i == popup.hover:
 				c.fill(rowRect, 4, th.itemHover)
-			case i == popupSelected:
+			case i == popup.selected:
 				c.fill(rowRect, 4, th.itemHover.alpha(th.itemHover.A*0.75))
 			}
-			if i == popupSelected {
+			if i == popup.selected {
 				// Windows 11 accent selection pill on the leading edge.
 				pill := rectF{rowRect.L + 1, rowRect.T + 8, rowRect.L + 4, rowRect.B - 8}
 				c.fill(pill, 1.5, th.accent)
@@ -308,12 +315,12 @@ func paintPopup() {
 	c.unclip()
 
 	if hasScroll {
-		trackT, trackB := float32(popupPad+4), popupH-popupPad-4
+		trackT, trackB := float32(popupPad+4), popup.h-popupPad-4
 		trackH := trackB - trackT
-		thumbH := max(24, trackH*(popupViewH/popupContentH))
-		ratio := popupScrollY / popupMaxScroll()
+		thumbH := max(24, trackH*(popup.viewH/popup.contentH))
+		ratio := popup.scrollY / popupMaxScroll()
 		thumbT := trackT + (trackH-thumbH)*ratio
-		thumb := rectF{popupW - 7, thumbT, popupW - 4, thumbT + thumbH}
+		thumb := rectF{popup.w - 7, thumbT, popup.w - 4, thumbT + thumbH}
 		c.fill(thumb, 1.5, th.subtle.alpha(0.45))
 	}
 	c.end()
@@ -331,10 +338,10 @@ func popupHandleKey(vk uintptr) bool {
 		popupMoveSelection(1)
 		return true
 	case 0x0d: // VK_RETURN
-		if popupHover >= 0 {
-			popupChoose(popupHover)
-		} else if popupSelected >= 0 {
-			popupChoose(popupSelected)
+		if popup.hover >= 0 {
+			popupChoose(popup.hover)
+		} else if popup.selected >= 0 {
+			popupChoose(popup.selected)
 		}
 		return true
 	}
@@ -344,44 +351,44 @@ func popupHandleKey(vk uintptr) bool {
 func popupScrollWheel(wParam uintptr) {
 	if maxS := popupMaxScroll(); maxS > 0 {
 		delta := float32(hiword(wParam)) / 120
-		popupScrollY = max(0, min(popupScrollY-delta*popupScroll, maxS))
-		invalidateRect.Call(popupWnd, 0, 0)
+		popup.scrollY = max(0, min(popup.scrollY-delta*popupScroll, maxS))
+		invalidateRect.Call(popup.hwnd, 0, 0)
 	}
 }
 
 func popupProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	switch message {
 	case wmMouseActivate:
-		if popupOwner != 0 {
+		if popup.owner != 0 {
 			return 3 // MA_NOACTIVATE: keep the settings window focused.
 		}
 		return 1 // MA_ACTIVATE
 	case wmActivate:
-		if popupOwner == 0 && wParam&0xffff == 0 {
+		if popup.owner == 0 && wParam&0xffff == 0 {
 			closePopup()
 		}
 		return 0
 	case wmMouseMove:
-		if hit := popupHit(loword(lParam), hiword(lParam)); hit != popupHover {
-			popupHover = hit
+		if hit := popupHit(loword(lParam), hiword(lParam)); hit != popup.hover {
+			popup.hover = hit
 			invalidateRect.Call(hwnd, 0, 0)
 			trackMouseLeave(hwnd)
 		}
 		return 0
 	case wmMouseLeave:
-		if popupHover != -1 {
-			popupHover = -1
+		if popup.hover != -1 {
+			popup.hover = -1
 			invalidateRect.Call(hwnd, 0, 0)
 		}
 		return 0
 	case wmLButtonDown:
-		popupPressed = popupHit(loword(lParam), hiword(lParam))
+		popup.pressed = popupHit(loword(lParam), hiword(lParam))
 		invalidateRect.Call(hwnd, 0, 0)
 		return 0
 	case wmLButtonUp:
 		hit := popupHit(loword(lParam), hiword(lParam))
-		pressed := popupPressed
-		popupPressed = -1
+		pressed := popup.pressed
+		popup.pressed = -1
 		if hit >= 0 && hit == pressed {
 			popupChoose(hit)
 		} else {

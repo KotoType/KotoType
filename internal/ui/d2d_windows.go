@@ -145,10 +145,11 @@ type textFont struct {
 
 // canvas draws one window with Direct2D.
 type canvas struct {
-	hwnd   uintptr
-	dpi    float32
-	target *winapi.Object
-	brush  *winapi.Object
+	hwnd      uintptr
+	dpi       float32
+	target    *winapi.Object
+	brush     *winapi.Object
+	onRelease func()
 }
 
 func newCanvas(hwnd uintptr, dpi int) *canvas {
@@ -168,6 +169,9 @@ func (c *canvas) pixels(v int32) float32 { return float32(v) * 96 / c.dpi }
 func (c *canvas) release() {
 	if c == nil {
 		return
+	}
+	if c.onRelease != nil {
+		c.onRelease()
 	}
 	c.brush.Release()
 	c.target.Release()

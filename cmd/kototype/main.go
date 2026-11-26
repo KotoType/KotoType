@@ -38,8 +38,12 @@ func main() {
 	if !ui.SingleInstance(version) {
 		return
 	}
-	// A missing or unreadable file means default settings.
-	cfg, _ := config.Load()
+	// A missing or unreadable file falls back to defaults; surface any load error in settings.
+	cfg, loadErr := config.Load()
+	var loadError string
+	if loadErr != nil {
+		loadError = "读取配置失败：" + loadErr.Error()
+	}
 	pm := provider.NewManager()
 	defer pm.Close()
 	go func(id string) { _, _ = pm.Ensure(id) }(cfg.Provider)
@@ -76,14 +80,15 @@ func main() {
 		desktop.SetAutostart(true) // The executable may have moved since it was registered.
 	}
 	err := ui.Run(ui.Options{
-		Version: version,
-		Config:  cfg,
-		OnChange: func(next config.Config) {
+		Version:   version,
+		Config:    cfg,
+		LoadError: loadError,
+		OnChange: func(next config.Config) error {
 			mu.Lock()
 			previous := cfg
 			cfg = next
 			mu.Unlock()
-			config.Save(next)
+			err := config.Save(next)
 			if next.Hotkey != previous.Hotkey {
 				desktop.SetHotkey(next.Hotkey)
 			}
@@ -93,6 +98,7 @@ func main() {
 			if next.Provider != previous.Provider {
 				go func(id string) { _, _ = pm.Ensure(id) }(next.Provider)
 			}
+			return err
 		},
 		Toggle:    controller.Toggle,
 		Stop:      controller.Stop,
