@@ -15,7 +15,7 @@ import (
 
 type mockTarget struct {
 	mu       sync.Mutex
-	text     []rune
+	text     string
 	done     chan struct{}
 	reason   string
 	released bool
@@ -26,10 +26,10 @@ func newMockTarget() *mockTarget {
 	return &mockTarget{done: make(chan struct{})}
 }
 
-func (m *mockTarget) Type(erase int, text string) error {
+func (m *mockTarget) Compose(text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.text = append(m.text[:max(0, len(m.text)-erase)], []rune(text)...)
+	m.text = text
 	return nil
 }
 
@@ -61,7 +61,7 @@ func (m *mockTarget) closeWith(reason string) {
 func (m *mockTarget) content() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return string(m.text)
+	return m.text
 }
 
 func TestControllerGracefulFinishViaToggle(t *testing.T) {

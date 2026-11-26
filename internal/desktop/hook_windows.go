@@ -174,8 +174,8 @@ func modifier(vk uint32) uint32 {
 	return vk
 }
 
-// maskTag marks sendMask's events so the hook lets them through untouched.
-const maskTag uintptr = 0x584d << 48
+// maskTag marks sendMask's events ("KT") so the hook lets them through untouched.
+const maskTag uintptr = 0x4b54 << 48
 
 type keyInput struct {
 	Kind        uint32

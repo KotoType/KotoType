@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"image"
+	"sync"
+	"syscall"
 	"unicode/utf16"
 	"unsafe"
 
@@ -17,9 +19,17 @@ import (
 // composition. It is the only way text is written.
 
 var (
-	findWindowEx       = user32.NewProc("FindWindowExW")
-	sendMessageTimeout = user32.NewProc("SendMessageTimeoutW")
-	tipClass           = windows.StringToUTF16Ptr(tip.WindowClass)
+	findWindowEx                = user32.NewProc("FindWindowExW")
+	sendMessageTimeout          = user32.NewProc("SendMessageTimeoutW")
+	registerClassEx             = user32.NewProc("RegisterClassExW")
+	createWindowEx              = user32.NewProc("CreateWindowExW")
+	destroyWindow               = user32.NewProc("DestroyWindow")
+	defWindowProc               = user32.NewProc("DefWindowProcW")
+	changeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
+	getModuleHandle             = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetModuleHandleW")
+	tipClass                    = windows.StringToUTF16Ptr(tip.WindowClass)
+	tipReplyClass               = windows.StringToUTF16Ptr("KotoTypeTipReply")
+	tipReplyClassOnce           sync.Once
 )
 
 // Commands of the text service window, see tip/kototype_tip.cpp.
@@ -27,12 +37,74 @@ const (
 	tipQuery   = 1 // -> generation<<2 | state (1 editable, 2 not writable, 0 no text focus)
 	tipCompose = 2 // show text as the composition
 	tipCommit  = 3 // replace the composition with text, if any, and end it
-	tipCaret   = 4 // read selection (1) or view (2) screen rect into service cache
-	tipCaretL  = 5 // full int32 left
-	tipCaretT  = 6 // full int32 top
-	tipCaretR  = 7 // full int32 right
-	tipCaretB  = 8 // full int32 bottom
+	tipCaret   = 4 // read selection (1) or view (2) rect and send 16-byte RECT back to reply HWND
 )
+
+type copyDataStruct struct {
+	Command uintptr
+	Size    uint32
+	Data    unsafe.Pointer
+}
+
+// Reply window state accessed exclusively on the desktop worker thread.
+var (
+	tipReplyWnd    uintptr
+	caretReplyTip  uintptr
+	caretReplyRect windows.Rect
+	caretReplyGot  bool
+)
+
+var tipReplyCallback = syscall.NewCallback(func(hwnd, message, wParam, lParam uintptr) uintptr {
+	if message == 0x4a && caretReplyTip != 0 && wParam == caretReplyTip && lParam != 0 {
+		cds := (*copyDataStruct)(*(*unsafe.Pointer)(unsafe.Pointer(&lParam)))
+		if cds.Command == tip.CmdMagic|tipCaret && cds.Size == uint32(unsafe.Sizeof(caretReplyRect)) && cds.Data != nil {
+			caretReplyRect = *(*windows.Rect)(cds.Data)
+			caretReplyGot = true
+			return 1
+		}
+	}
+	r, _, _ := defWindowProc.Call(hwnd, message, wParam, lParam)
+	return r
+})
+
+func createTipReplyWindow() uintptr {
+	mod, _, _ := getModuleHandle.Call(0)
+	tipReplyClassOnce.Do(func() {
+		wc := struct {
+			Size       uint32
+			Style      uint32
+			WndProc    uintptr
+			ClsExtra   int32
+			WndExtra   int32
+			Instance   uintptr
+			Icon       uintptr
+			Cursor     uintptr
+			Background uintptr
+			MenuName   *uint16
+			ClassName  *uint16
+			IconSm     uintptr
+		}{
+			WndProc:   tipReplyCallback,
+			Instance:  mod,
+			ClassName: tipReplyClass,
+		}
+		wc.Size = uint32(unsafe.Sizeof(wc))
+		registerClassEx.Call(uintptr(unsafe.Pointer(&wc)))
+	})
+	hwnd, _, _ := createWindowEx.Call(0, uintptr(unsafe.Pointer(tipReplyClass)), 0, 0, 0, 0, 0, 0, ^uintptr(2), 0, mod, 0) // HWND_MESSAGE
+	if hwnd != 0 {
+		// Allow lower-integrity target apps to send back the 16-byte caret RECT
+		// when kototype.exe itself is running elevated.
+		changeWindowMessageFilterEx.Call(hwnd, 0x4a, 1, 0) // WM_COPYDATA, MSGFLT_ALLOW
+	}
+	return hwnd
+}
+
+func destroyTipReplyWindow(hwnd uintptr) {
+	if hwnd != 0 {
+		destroyWindow.Call(hwnd)
+	}
+}
 
 type guiThreadInfo struct {
 	Size, Flags                                         uint32
@@ -75,35 +147,35 @@ func findTip(window uintptr) uintptr {
 // tipSend delivers a command and returns its answer; ok is false when the
 // application did not answer in time.
 func tipSend(tipWnd, command uintptr, text string) (answer uintptr, ok bool) {
+	return tipSendWithReply(tipWnd, 0, command, text, 0x1|0x2) // SMTO_BLOCK | SMTO_ABORTIFHUNG
+}
+
+func tipSendWithReply(tipWnd, replyWnd, command uintptr, text string, flags uintptr) (answer uintptr, ok bool) {
 	chars := utf16.Encode([]rune(text))
-	data := struct {
-		Command uintptr
-		Size    uint32
-		Text    unsafe.Pointer
-	}{Command: tip.CmdMagic | command, Size: uint32(len(chars) * 2)}
+	data := copyDataStruct{Command: tip.CmdMagic | command, Size: uint32(len(chars) * 2)}
 	if len(chars) > 0 {
-		data.Text = unsafe.Pointer(&chars[0])
+		data.Data = unsafe.Pointer(&chars[0])
 	}
-	// WM_COPYDATA; SMTO_BLOCK | SMTO_ABORTIFHUNG
-	r, _, _ := sendMessageTimeout.Call(tipWnd, 0x4a, 0, uintptr(unsafe.Pointer(&data)), 0x1|0x2, 500, uintptr(unsafe.Pointer(&answer)))
+	r, _, _ := sendMessageTimeout.Call(tipWnd, 0x4a, replyWnd, uintptr(unsafe.Pointer(&data)), flags, 500, uintptr(unsafe.Pointer(&answer)))
 	return answer, r != 0
 }
 
 // tipCaretRect asks the text service for the focused selection's screen rect
-// (exact=true) or the text view's screen rect (exact=false).
+// (exact=true) or the text view's screen rect (exact=false) in a single RPC.
 func tipCaretRect(service uintptr) (rect image.Rectangle, exact bool, ok bool) {
-	kind, sent := tipSend(service, tipCaret, "")
-	if !sent || kind == 0 {
+	if tipReplyWnd == 0 {
 		return image.Rectangle{}, false, false
 	}
-	l, ok1 := tipSend(service, tipCaretL, "")
-	t, ok2 := tipSend(service, tipCaretT, "")
-	r, ok3 := tipSend(service, tipCaretR, "")
-	b, ok4 := tipSend(service, tipCaretB, "")
-	if !ok1 || !ok2 || !ok3 || !ok4 {
+	caretReplyTip = service
+	caretReplyGot = false
+	defer func() { caretReplyTip = 0 }()
+	// Omit SMTO_BLOCK so Windows can dispatch the TIP's synchronous WM_COPYDATA
+	// reply back into tipReplyWnd on this worker thread without deadlocking.
+	kind, sent := tipSendWithReply(service, tipReplyWnd, tipCaret, "", 0x2) // SMTO_ABORTIFHUNG
+	if !sent || kind == 0 || !caretReplyGot {
 		return image.Rectangle{}, false, false
 	}
-	left, top := int(int32(l)), int(int32(t))
-	right, bottom := int(int32(r)), int(int32(b))
+	left, top := int(caretReplyRect.Left), int(caretReplyRect.Top)
+	right, bottom := int(caretReplyRect.Right), int(caretReplyRect.Bottom)
 	return image.Rect(left, top, max(right, left+1), max(bottom, top+1)), kind == 1, true
 }

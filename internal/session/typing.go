@@ -2,6 +2,7 @@ package session
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/KotoType/KotoType/internal/config"
 	"github.com/KotoType/KotoType/internal/desktop"
@@ -74,31 +75,30 @@ func Format(text, punctuation string) string {
 	return strings.Join(strings.Fields(out.String()), " ")
 }
 
-// typist keeps the external text field equal to the formatted transcript by
-// erasing back to the first difference and typing the rest. In confirmed
-// mode only final text is typed, so it never erases.
+// typist keeps the external text field's active composition equal to the
+// formatted transcript. In confirmed mode only the stable prefix is composed.
 type typist struct {
 	target      desktop.Target
 	confirmed   bool
 	punctuation string
-	typed       []rune
+	composed    string
 }
 
 func (t *typist) update(text string, stable int) error {
 	if t.confirmed {
+		stable = max(0, min(stable, len(text)))
+		for stable > 0 && stable < len(text) && !utf8.RuneStart(text[stable]) {
+			stable--
+		}
 		text = text[:stable]
 	}
-	next := []rune(Format(text, t.punctuation))
-	same := 0
-	for same < len(t.typed) && same < len(next) && t.typed[same] == next[same] {
-		same++
-	}
-	if same == len(t.typed) && same == len(next) {
+	next := Format(text, t.punctuation)
+	if next == t.composed {
 		return nil
 	}
-	if err := t.target.Type(len(t.typed)-same, string(next[same:])); err != nil {
+	if err := t.target.Compose(next); err != nil {
 		return err
 	}
-	t.typed = next
+	t.composed = next
 	return nil
 }

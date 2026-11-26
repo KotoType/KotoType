@@ -11,10 +11,10 @@ import (
 
 // Target is one external text field locked for a dictation session. It ends
 // (Done closes) as soon as focus, the foreground window or the keyboard says
-// the user moved on; Type after that is refused, never misdirected.
+// the user moved on; Compose after that is refused, never misdirected.
 type Target interface {
-	// Type replaces the last erase characters it wrote with text.
-	Type(erase int, text string) error
+	// Compose replaces the active composition with text.
+	Compose(text string) error
 	// Anchor is the caret rectangle in screen pixels, or the field's bounds
 	// when the caret cannot be located; ok is false if neither is known.
 	Anchor() (r image.Rectangle, ok bool)

@@ -33,10 +33,9 @@ type target struct {
 	window      uintptr
 	tip         uintptr // Text service window on the thread that owns the focus.
 	state       uintptr // Its QUERY answer when acquired; any change means the focus moved.
-	composed    []rune  // The composition so far.
 	anchor      image.Rectangle
 	anchored    bool
-	anchorDirty bool // Set after Type so the next poll refreshes caret position once laid out.
+	anchorDirty bool // Set after Compose so the next poll refreshes caret position once laid out.
 	done        chan struct{}
 	reason      string // Written once under mu before done closes.
 }
@@ -111,6 +110,11 @@ func Start(hotkey string, onHotkey func()) error {
 		if winapi.InitMTA() == nil {
 			defer winapi.Uninit()
 		}
+		tipReplyWnd = createTipReplyWindow()
+		defer func() {
+			destroyTipReplyWindow(tipReplyWnd)
+			tipReplyWnd = 0
+		}()
 		// The focus is polled only while a target is active; idle, the worker
 		// sleeps until a job arrives.
 		var poll *time.Ticker
@@ -311,8 +315,8 @@ func (t *target) Release() {
 	stopIf(t, "已停止")
 }
 
-// Type replaces the last erase characters of the composition with text.
-func (t *target) Type(erase int, text string) error {
+// Compose replaces the active composition with text.
+func (t *target) Compose(text string) error {
 	var err error
 	do(func() {
 		if current() != t || !stillFocused(t) {
@@ -320,11 +324,7 @@ func (t *target) Type(erase int, text string) error {
 			err = errors.New("输入框已失去焦点")
 			return
 		}
-		if erase == 0 && text == "" {
-			return
-		}
-		t.composed = append(t.composed[:max(0, len(t.composed)-erase)], []rune(text)...)
-		if queued, _ := tipSend(t.tip, tipCompose, string(t.composed)); queued != 1 {
+		if queued, _ := tipSend(t.tip, tipCompose, text); queued != 1 {
 			stopIf(t, "文字输入失败")
 			err = errors.New("输入法服务没有响应")
 			return

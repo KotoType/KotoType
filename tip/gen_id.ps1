@@ -21,11 +21,13 @@ function Format-GuidParts([byte[]]$b) {
 $clsid = Format-GuidParts $h[0..15]
 $prof  = Format-GuidParts $h[16..31]
 $wcls  = "KotoTypeTipWindow.$($clsid.Short)"
-# Derive build-specific command/close tokens from the source hash (24-bit high mask
-# for WM_COPYDATA dwData so both x86 and x64 fit command in the low 8 bits).
-$cmdMagic   = (([uint32]$h[0] -shl 24) -bor ([uint32]$h[1] -shl 16) -bor ([uint32]$h[2] -shl 8))
+# Derive independent build-specific stray-message guards from domain-separated
+# hashes so they never share prefix bytes with WindowClass or CLSID.
+$cmdHash   = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes('cmd:') + $bytes)
+$closeHash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes('close:') + $bytes)
+$cmdMagic   = (([uint32]$cmdHash[0] -shl 24) -bor ([uint32]$cmdHash[1] -shl 16) -bor ([uint32]$cmdHash[2] -shl 8))
 if ($cmdMagic -eq 0) { $cmdMagic = 0x4b540000 }
-$closeMagic = (([uint32]$h[16] -shl 24) -bor ([uint32]$h[17] -shl 16) -bor ([uint32]$h[18] -shl 8) -bor [uint32]$h[19])
+$closeMagic = (([uint32]$closeHash[0] -shl 24) -bor ([uint32]$closeHash[1] -shl 16) -bor ([uint32]$closeHash[2] -shl 8) -bor [uint32]$closeHash[3])
 if ($closeMagic -eq 0) { $closeMagic = 0x4b54434c }
 $cmdHex   = '0x{0:x8}' -f $cmdMagic
 $closeHex = '0x{0:x8}' -f $closeMagic

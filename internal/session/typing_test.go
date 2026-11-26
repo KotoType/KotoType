@@ -2,7 +2,9 @@ package session
 
 import (
 	"image"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestFormat(t *testing.T) {
@@ -24,15 +26,17 @@ func TestFormat(t *testing.T) {
 	}
 }
 
-// field is an editable text field that counts what was typed into it.
+// field is an editable text field that tracks every composition update.
 type field struct {
-	text   []rune
-	erased int
+	text    string
+	revises int
 }
 
-func (f *field) Type(erase int, text string) error {
-	f.text = append(f.text[:len(f.text)-erase], []rune(text)...)
-	f.erased += erase
+func (f *field) Compose(text string) error {
+	if !strings.HasPrefix(text, f.text) {
+		f.revises++
+	}
+	f.text = text
 	return nil
 }
 func (f *field) Anchor() (image.Rectangle, bool) { return image.Rectangle{}, false }
@@ -61,16 +65,16 @@ func TestLiveTypingRevisesTheField(t *testing.T) {
 		if err := writer.update(u.text, u.stable); err != nil {
 			t.Fatal(err)
 		}
-		if string(f.text) != u.text {
-			t.Fatalf("field holds %q after %q", string(f.text), u.text)
+		if f.text != u.text {
+			t.Fatalf("field holds %q after %q", f.text, u.text)
 		}
 	}
-	if f.erased == 0 {
-		t.Fatal("inserting the comma and question mark must have erased something")
+	if f.revises == 0 {
+		t.Fatal("inserting the comma and question mark must have revised earlier text")
 	}
 }
 
-func TestConfirmedTypingNeverErases(t *testing.T) {
+func TestConfirmedTypingNeverRevises(t *testing.T) {
 	for _, punctuation := range []string{PunctuationKeep, PunctuationNoFinal, PunctuationNone, PunctuationSpace} {
 		var f field
 		writer := typist{target: &f, confirmed: true, punctuation: punctuation}
@@ -78,12 +82,42 @@ func TestConfirmedTypingNeverErases(t *testing.T) {
 			if err := writer.update(u.text, u.stable); err != nil {
 				t.Fatal(err)
 			}
-			if want := Format(u.text[:u.stable], punctuation); string(f.text) != want {
-				t.Fatalf("%q: field holds %q, want %q", punctuation, string(f.text), want)
+			if want := Format(u.text[:u.stable], punctuation); f.text != want {
+				t.Fatalf("%q: field holds %q, want %q", punctuation, f.text, want)
 			}
 		}
-		if f.erased != 0 {
-			t.Errorf("%q: erased %d characters of confirmed text", punctuation, f.erased)
+		if f.revises != 0 {
+			t.Errorf("%q: revised confirmed text %d times", punctuation, f.revises)
 		}
+	}
+}
+
+func TestStableBoundsAndUTF8Safety(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		text   string
+		stable int
+		want   string
+	}{
+		{"negative", "你好", -5, ""},
+		{"overflow", "你好", 999, "你好"},
+		{"mid-rune-1", "你好世界", 1, ""},
+		{"mid-rune-2", "你好世界", 2, ""},
+		{"mid-rune-4", "你好世界", 4, "你"},
+		{"exact-rune", "你好世界", 6, "你好"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var f field
+			writer := typist{target: &f, confirmed: true}
+			if err := writer.update(tc.text, tc.stable); err != nil {
+				t.Fatal(err)
+			}
+			if !utf8.ValidString(f.text) {
+				t.Fatalf("invalid UTF-8 produced: %q", f.text)
+			}
+			if f.text != tc.want {
+				t.Fatalf("got %q, want %q", f.text, tc.want)
+			}
+		})
 	}
 }

@@ -11,7 +11,7 @@
 // heap). Old copies stay loaded in long-running processes after an update, so
 // each build uses a deterministic source-derived CLSID and window class.
 //
-// Protocol 3 (COPYDATASTRUCT.dwData = KT_CMD_MAGIC | command, lpData = UTF-16
+// Protocol 4 (COPYDATASTRUCT.dwData = KT_CMD_MAGIC | command, lpData = UTF-16
 // text without terminator):
 //   QUERY   -> (generation << 2) | state; state 1 editable, 2 not writable
 //              (read-only, or the application disabled keyboard input as it
@@ -21,12 +21,13 @@
 //   COMPOSE -> show text as the composition, starting one if needed.
 //   COMMIT  -> replace the composition with text (if any) and end it.
 //   CARET   -> read screen rect of selection (returns 1) or view (returns 2),
-//              or 0 if unavailable; cached for CARET_L/T/R/B.
-//   CARET_L/T/R/B -> full 32-bit LONG screen coordinates from the last CARET call.
+//              or 0 if unavailable; when non-zero and wParam is a valid reply
+//              HWND, replies once via WM_COPYDATA carrying the 16-byte RECT.
 // COMPOSE and COMMIT return 1 when the edit was queued.
 //
-// WM_COPYDATA from lower-integrity processes stays blocked (UIPI): letting it
-// through would let any program type into elevated windows.
+// KT_CMD_MAGIC and KT_CLOSE_MAGIC are build-specific stray-message guards;
+// cross-privilege isolation is enforced by Windows UIPI (WM_COPYDATA from
+// lower-integrity processes stays blocked).
 #include <windows.h>
 #include <msctf.h>
 #include <olectl.h>
@@ -39,7 +40,7 @@ const CLSID CLSID_KotoTypeTip = KT_CLSID_INIT;
 const GUID PROFILE_KotoTypeTip = KT_PROFILE_INIT;
 const wchar_t DESCRIPTION[] = L"KotoType";
 const wchar_t WINDOW_CLASS[] = KT_WINDOW_CLASS;
-const wchar_t PROTOCOL[] = L"3";
+const wchar_t PROTOCOL[] = L"4";
 const DWORD MAX_TEXT_BYTES = 1 << 20; // kototype.exe sends one dictation at most.
 const LANGID LANGUAGES[] = {
     0x0804, // zh-CN
@@ -56,7 +57,7 @@ const GUID *const CATEGORIES[] = {&GUID_TFCAT_TIP_SPEECH, &GUID_TFCAT_TIPCAP_IMM
 const wchar_t CLSID_KEY[] = L"Software\\Classes\\CLSID\\" KT_CLSID_STR;
 const wchar_t TIP_KEY[] = L"Software\\Microsoft\\CTF\\TIP\\" KT_CLSID_STR;
 
-enum Command : ULONG_PTR { QUERY = 1, COMPOSE = 2, COMMIT = 3, CARET = 4, CARET_L = 5, CARET_T = 6, CARET_R = 7, CARET_B = 8 };
+enum Command : ULONG_PTR { QUERY = 1, COMPOSE = 2, COMMIT = 3, CARET = 4 };
 
 HINSTANCE dllInstance;
 
@@ -356,11 +357,7 @@ private:
         if (window) SetWindowLongPtrW(window, GWLP_USERDATA, (LONG_PTR)this);
     }
 
-    LRESULT Handle(ULONG_PTR command, const wchar_t *text, LONG length) {
-        if (command == CARET_L) return (LRESULT)caretRect.left;
-        if (command == CARET_T) return (LRESULT)caretRect.top;
-        if (command == CARET_R) return (LRESULT)caretRect.right;
-        if (command == CARET_B) return (LRESULT)caretRect.bottom;
+    LRESULT Handle(ULONG_PTR command, HWND sender, const wchar_t *text, LONG length) {
         ITfContext *context = FocusedContext();
         if (!context) return 0;
         LRESULT answer = 0;
@@ -378,6 +375,14 @@ private:
                 HRESULT result = S_OK;
                 context->RequestEditSession(client, session, TF_ES_SYNC | TF_ES_READ, &result);
                 session->Release();
+            }
+            if (caretKind && sender && IsWindow(sender)) {
+                COPYDATASTRUCT reply = {};
+                reply.dwData = (ULONG_PTR)KT_CMD_MAGIC | CARET;
+                reply.cbData = sizeof(RECT);
+                reply.lpData = &caretRect;
+                DWORD_PTR ignored = 0;
+                SendMessageTimeoutW(sender, WM_COPYDATA, (WPARAM)window, (LPARAM)&reply, SMTO_ABORTIFHUNG, 100, &ignored);
             }
             answer = caretKind;
         } else if ((command == COMPOSE || command == COMMIT) && length >= 0) {
@@ -406,7 +411,7 @@ private:
             if (data->cbData > 0 && !data->lpData) return 0;
             if ((data->dwData & ~(ULONG_PTR)0xffu) != (ULONG_PTR)KT_CMD_MAGIC) return 0;
             LONG length = data->lpData ? (LONG)(data->cbData / sizeof(wchar_t)) : 0;
-            return service->Handle(data->dwData & 0xffu, (const wchar_t *)data->lpData, length);
+            return service->Handle(data->dwData & 0xffu, (HWND)wParam, (const wchar_t *)data->lpData, length);
         }
         if (message == WM_CLOSE) {
             if (wParam != (WPARAM)KT_CLOSE_MAGIC) return 0;
