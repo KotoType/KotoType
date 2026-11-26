@@ -1,5 +1,7 @@
-// Package ui draws the floating dictation bar and the settings window with
-// each platform's own window API. Run owns the calling OS thread.
+//go:build windows && amd64
+
+// Package ui draws the floating dictation bar and the settings window using
+// native Windows Direct2D / DirectWrite. Run owns the calling OS thread.
 package ui
 
 import (

@@ -22,7 +22,7 @@ var Typings = []config.Choice{
 	{Value: TypingConfirmed, Name: "整句确认后上屏"},
 }
 
-// Punctuations mirror the official client's "标点设置".
+// Punctuations control how trailing and mid-sentence punctuation is formatted.
 var Punctuations = []config.Choice{
 	{Value: PunctuationKeep, Name: "智能添加标点"},
 	{Value: PunctuationNoFinal, Name: "省略句末标点"},
@@ -30,7 +30,7 @@ var Punctuations = []config.Choice{
 	{Value: PunctuationSpace, Name: "空格代替标点"},
 }
 
-// AutoStops are asr.Options.EndPause durations.
+// AutoStops are EndPause durations sent to ASR providers.
 var AutoStops = []config.Choice{
 	{Value: "", Name: "不自动结束（连续听写）"},
 	{Value: "1s", Name: "停顿 1 秒后结束"},
@@ -45,10 +45,9 @@ const (
 	otherMarks     = "，、；：,"
 )
 
-// Format applies the punctuation setting to a transcript. Like the official
-// client it is done locally on the recognized text; the service always
-// punctuates. A "." only counts as punctuation at the end of a sentence, so
-// decimals and domain names survive.
+// Format applies the punctuation setting locally on the recognized text. A "."
+// only counts as punctuation at the end of a sentence, so decimals and domain
+// names survive.
 func Format(text, punctuation string) string {
 	// English models start their output with a space.
 	text = strings.TrimLeft(text, " ")

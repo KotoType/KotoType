@@ -42,6 +42,7 @@ var (
 	emptyClipboard = user32.NewProc("EmptyClipboard")
 	setClipboard   = user32.NewProc("SetClipboardData")
 	globalAlloc    = kernel32.NewProc("GlobalAlloc")
+	globalFree     = kernel32.NewProc("GlobalFree")
 	globalLock     = kernel32.NewProc("GlobalLock")
 	globalUnlock   = kernel32.NewProc("GlobalUnlock")
 	rtlMoveMemory  = kernel32.NewProc("RtlMoveMemory")
@@ -138,7 +139,7 @@ func sizeAboutWindow() {
 func showAbout() {
 	aboutMica = styleFrame(aboutWnd, true)
 	if !visible(aboutWnd) {
-		anchorWnd := settingsWnd
+		anchorWnd := settings.hwnd
 		if !visible(anchorWnd) {
 			anchorWnd, _, _ = getForeground.Call()
 		}
@@ -155,9 +156,9 @@ func showAbout() {
 		w, h := ar.Right-ar.Left, ar.Bottom-ar.Top
 		work := workArea(monitor)
 		cx, cy := (work.Left+work.Right)/2, (work.Top+work.Bottom)/2
-		if visible(settingsWnd) {
+		if visible(settings.hwnd) {
 			var sr windows.Rect
-			getWindowRect.Call(settingsWnd, uintptr(unsafe.Pointer(&sr)))
+			getWindowRect.Call(settings.hwnd, uintptr(unsafe.Pointer(&sr)))
 			cx, cy = (sr.Left+sr.Right)/2, (sr.Top+sr.Bottom)/2
 		}
 		x := max(work.Left, min(cx-w/2, work.Right-w))
@@ -183,10 +184,14 @@ func copyTextToClipboard(text string) {
 		return
 	}
 	ptr, _, _ := globalLock.Call(mem)
-	if ptr != 0 {
-		rtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&chars[0])), size)
-		globalUnlock.Call(mem)
-		setClipboard.Call(13, mem) // CF_UNICODETEXT
+	if ptr == 0 {
+		globalFree.Call(mem)
+		return
+	}
+	rtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&chars[0])), size)
+	globalUnlock.Call(mem)
+	if r, _, _ := setClipboard.Call(13, mem); r == 0 { // CF_UNICODETEXT
+		globalFree.Call(mem)
 	}
 }
 
@@ -326,7 +331,7 @@ func aboutProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			case aboutHitAuthor:
 				openURL(authorURL)
 			case aboutHitGitHub:
-				openAbout()
+				openURL(aboutURL)
 			case aboutHitCopy:
 				copyTextToClipboard(fmt.Sprintf("KotoType %s (%s/%s)", opts.Version, runtime.GOOS, runtime.GOARCH))
 				aboutCopied = true

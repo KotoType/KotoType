@@ -1,3 +1,5 @@
+//go:build windows && amd64
+
 package ui
 
 import (
@@ -7,16 +9,27 @@ import (
 	"github.com/KotoType/KotoType/internal/session"
 )
 
+type fieldKind uint8
+
+const (
+	fieldSelect fieldKind = iota
+	fieldToggle
+	fieldNumber
+	fieldHotkey
+)
+
 // field is one row of the settings form: a label and a drop-down list, toggle
 // switch, numeric input or hotkey button. Dynamic provider fields live under "识别".
 type field struct {
-	section  string // Heading shown above this row.
-	hotkey   bool   // A button that records a key combination, instead of a list.
-	number   bool   // A numeric text input with a trailing unit hint.
-	rebuilds bool   // Changing this field rebuilds the dynamic form rows.
+	key      string    // Stable identifier for async choice reloads.
+	section  string    // Heading shown above this row.
+	kind     fieldKind // Explicit control kind (select, toggle, number, hotkey).
+	rebuilds bool      // Changing this field rebuilds the dynamic form rows.
 	label    string
 	unit     string // Trailing hint for number fields.
 	fallback string // Default display value for number fields when stored empty.
+	onValue  string // Value persisted when a fieldToggle is on.
+	offValue string // Value persisted when a fieldToggle is off.
 	choices  []config.Choice
 	// load fetches choices that are slow to get or change at runtime; it runs
 	// off the UI thread and its result replaces choices.
@@ -96,7 +109,7 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 
 	fields = append(fields,
 		field{
-			section: "输入", label: "麦克风",
+			key: "microphone", section: "输入", label: "麦克风",
 			choices: []config.Choice{{Name: "系统默认麦克风"}},
 			load: func() ([]config.Choice, error) {
 				list, err := devices()
@@ -114,16 +127,20 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 			set:     func(c *config.Config, v string) { c.Microphone = v },
 		},
 		field{
-			label:   "回声消除",
-			choices: []config.Choice{{Name: "开启"}, {Value: "off", Name: "关闭"}},
-			get:     func(c *config.Config) string { return c.EchoCancel },
-			set:     func(c *config.Config, v string) { c.EchoCancel = v },
+			label:    "回声消除",
+			kind:     fieldToggle,
+			onValue:  "",
+			offValue: "off",
+			get:      func(c *config.Config) string { return c.EchoCancel },
+			set:      func(c *config.Config, v string) { c.EchoCancel = v },
 		},
 		field{
-			label:   "压低音量",
-			choices: []config.Choice{{Name: "关闭"}, {Value: "on", Name: "开启"}},
-			get:     func(c *config.Config) string { return c.DuckVolume },
-			set:     func(c *config.Config, v string) { c.DuckVolume = v },
+			label:    "压低音量",
+			kind:     fieldToggle,
+			onValue:  "on",
+			offValue: "",
+			get:      func(c *config.Config) string { return c.DuckVolume },
+			set:      func(c *config.Config, v string) { c.DuckVolume = v },
 		},
 		field{
 			label: "上屏方式", choices: session.Typings,
@@ -141,7 +158,7 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 			set: func(c *config.Config, v string) { c.AutoStop = v },
 		},
 		field{
-			label: "自动隐藏", number: true, unit: "秒（0 立即隐藏）", fallback: "3",
+			label: "自动隐藏", kind: fieldNumber, unit: "秒（0 立即隐藏）", fallback: "3",
 			get: func(c *config.Config) string { return c.HideDelay },
 			set: func(c *config.Config, v string) { c.HideDelay = v },
 		},
@@ -152,21 +169,25 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 			set:     func(c *config.Config, v string) { c.BarStyle = v },
 		},
 		field{
-			section: "常规", label: "快捷键", hotkey: true,
+			section: "常规", label: "快捷键", kind: fieldHotkey,
 			get: func(c *config.Config) string { return c.Hotkey },
 			set: func(c *config.Config, v string) { c.Hotkey = v },
 		},
 		field{
-			label:   "提示音",
-			choices: []config.Choice{{Name: "开启"}, {Value: "off", Name: "关闭"}},
-			get:     func(c *config.Config) string { return c.Sound },
-			set:     func(c *config.Config, v string) { c.Sound = v },
+			label:    "提示音",
+			kind:     fieldToggle,
+			onValue:  "",
+			offValue: "off",
+			get:      func(c *config.Config) string { return c.Sound },
+			set:      func(c *config.Config, v string) { c.Sound = v },
 		},
 		field{
-			label:   "开机启动",
-			choices: []config.Choice{{Name: "关闭"}, {Value: "on", Name: "开启"}},
-			get:     func(c *config.Config) string { return c.Autostart },
-			set:     func(c *config.Config, v string) { c.Autostart = v },
+			label:    "开机启动",
+			kind:     fieldToggle,
+			onValue:  "on",
+			offValue: "",
+			get:      func(c *config.Config) string { return c.Autostart },
+			set:      func(c *config.Config, v string) { c.Autostart = v },
 		},
 	)
 	return fields

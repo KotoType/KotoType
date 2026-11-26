@@ -2,11 +2,13 @@ package ui
 
 import (
 	"errors"
+	"math"
 	"os"
 	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -74,6 +76,7 @@ var (
 	getDpiForWindow    = user32.NewProc("GetDpiForWindow")
 	adjustWindowRect   = user32.NewProc("AdjustWindowRectExForDpi")
 	setWinEventHook    = user32.NewProc("SetWinEventHook")
+	unhookWinEvent     = user32.NewProc("UnhookWinEvent")
 	getClassName       = user32.NewProc("GetClassNameW")
 	getWindowText      = user32.NewProc("GetWindowTextW")
 	getDpiForMonitor   = shcore.NewProc("GetDpiForMonitor")
@@ -122,10 +125,11 @@ const (
 	wmApp            = 0x8000
 	wmBarRefresh     = wmApp + 1 // A new session.State is waiting in latest.
 	wmTestRefresh    = wmApp + 2 // The settings test progressed.
-	wmChoices        = wmApp + 3 // wParam: index of the field whose choices loaded.
+	wmChoices        = wmApp + 3 // Async field choices finished loading.
 	wmShowSettings   = wmApp + 4 // Also posted by a second instance.
 	wmHotkey         = wmApp + 5 // A recorded hotkey is waiting in shared.
 	wmTipDone        = wmApp + 6 // An elevated text service install or uninstall finished.
+	wmProviders      = wmApp + 7 // Background provider discovery completed.
 	wmTray           = wmApp + 10
 
 	wsPopup        = 0x80000000
@@ -188,9 +192,10 @@ var (
 	mainWnd   uintptr // Hidden; owns the tray icon and receives posted work.
 	iconSmall uintptr
 	iconBig   uintptr
-	stateMu   sync.Mutex
-	latest    session.State
-	taskbarUp uintptr // "TaskbarCreated": Explorer restarted, re-add the tray icon.
+	stateMu      sync.Mutex
+	latest       session.State
+	barLevelBits atomic.Uint64 // Lock-free float64 microphone RMS level (0..1).
+	taskbarUp    uintptr       // "TaskbarCreated": Explorer restarted, re-add the tray icon.
 )
 
 func str(s string) *uint16 {
@@ -257,7 +262,7 @@ func appIcon(metric uintptr) uintptr {
 // trimIdleMemory returns unused heap and working-set pages once every visible
 // window has been dismissed.
 func trimIdleMemory() {
-	if visible(settingsWnd) || visible(aboutWnd) || visible(barWnd) || visible(popupWnd) {
+	if visible(settings.hwnd) || visible(aboutWnd) || visible(barWnd) || visible(popupWnd) {
 		return
 	}
 	debug.FreeOSMemory()
@@ -358,7 +363,15 @@ func Update(s session.State) {
 	stateMu.Lock()
 	latest = s
 	stateMu.Unlock()
-	postMessage.Call(mainWnd, wmBarRefresh, 0, 0)
+	if mainWnd != 0 {
+		postMessage.Call(mainWnd, wmBarRefresh, 0, 0)
+	}
+}
+
+// SetLevel records the current microphone RMS level (0..1) without waking the
+// UI message loop; the floating bar's animation timer samples it directly.
+func SetLevel(level float64) {
+	barLevelBits.Store(math.Float64bits(level))
 }
 
 // Run creates the tray icon, bar, settings window and popup flyout and pumps
@@ -430,11 +443,6 @@ func tray(action uintptr) {
 	notifyIcon.Call(action, uintptr(unsafe.Pointer(&data)))
 }
 
-// openAbout opens the project page in the default browser.
-func openAbout() {
-	shellExecute.Call(0, uintptr(unsafe.Pointer(str("open"))), uintptr(unsafe.Pointer(str(aboutURL))), 0, 0, 1) // SW_SHOWNORMAL
-}
-
 func trayMenu() {
 	var p point
 	getCursorPos.Call(uintptr(unsafe.Pointer(&p)))
@@ -490,7 +498,7 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		refreshTest()
 		return 0
 	case wmChoices:
-		choicesLoaded(int(wParam))
+		choicesLoaded()
 		return 0
 	case wmShowSettings:
 		showSettings()
@@ -499,8 +507,11 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		hotkeyRecorded()
 		return 0
 	case wmTipDone:
-		tipBusy = false
+		settings.tipBusy = false
 		refreshTip()
+		return 0
+	case wmProviders:
+		providersLoaded()
 		return 0
 	case wmTray:
 		switch lParam & 0xffff {
@@ -516,18 +527,24 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmDestroy:
 		tray(2) // NIM_DELETE
+		if barWinEventHook != 0 {
+			unhookWinEvent.Call(barWinEventHook)
+			barWinEventHook = 0
+		}
 		closePopup()
 		stopTest()
 		opts.Stop()
 		barCanvas.release()
-		settingsCanvas.release()
+		settings.canvas.release()
 		releaseAboutSurface()
 		popupCanvas.release()
-		if testEditFont != 0 {
-			deleteObject.Call(testEditFont)
+		if settings.testEditFont != 0 {
+			deleteObject.Call(settings.testEditFont)
+			settings.testEditFont = 0
 		}
-		if testEditBrush != 0 {
-			deleteObject.Call(testEditBrush)
+		if settings.testEditBrush != 0 {
+			deleteObject.Call(settings.testEditBrush)
+			settings.testEditBrush = 0
 		}
 		postQuitMessage.Call(0)
 		return 0

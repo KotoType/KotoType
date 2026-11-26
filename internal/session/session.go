@@ -30,7 +30,6 @@ type State struct {
 	Phase   Phase
 	Message string // For Idle: why the last dictation ended.
 	Text    string // Raw transcript of the current dictation, unconfirmed words included.
-	Level   float64
 	Anchor  image.Rectangle // Where the text goes, for placing the floating bar.
 	Placed  bool            // Anchor is meaningful.
 }
@@ -40,6 +39,7 @@ type Controller struct {
 	Recognize func(ctx context.Context, cfg config.Config, endPause time.Duration, record provider.Recorder, onText func(string, int), ready func()) error
 	Config    func() config.Config // Read at the start of each dictation.
 	OnState   func(State)          // Called from arbitrary goroutines.
+	OnLevel   func(float64)        // Optional lock-free microphone level sink (0..1).
 
 	mu       sync.Mutex
 	abort    context.CancelFunc // Stop typing at once.
@@ -127,11 +127,18 @@ func (c *Controller) run(ctx, listening context.Context, target desktop.Target) 
 		case <-ctx.Done():
 		}
 	}()
+	setLevel := func(v float64) {
+		if c.OnLevel != nil {
+			c.OnLevel(v)
+		}
+	}
+	defer setLevel(0)
 	go func() {
 		select {
 		case <-listening.Done():
 			if ctx.Err() == nil {
-				publish(func(s *State) { s.Phase, s.Level = Finishing, 0 })
+				setLevel(0)
+				publish(func(s *State) { s.Phase = Finishing })
 			}
 		case <-ctx.Done():
 		}
@@ -142,12 +149,15 @@ func (c *Controller) run(ctx, listening context.Context, target desktop.Target) 
 	endPause, _ := time.ParseDuration(cfg.AutoStop)
 	writer := typist{target: target, confirmed: cfg.Typing == TypingConfirmed, punctuation: cfg.Punctuation}
 	var typeErr error
-	err := c.Recognize(ctx, cfg, endPause, func(_ context.Context, send func([]byte) error, ready func()) error {
-		// Capture follows listening, not ctx: ending it alone lets the
-		// recognizer fetch the final result.
-		return audio.Capture(listening, cfg.Microphone, cfg.EchoCancel != "off", func(pcm []byte) error {
-			level := audio.Level(pcm)
-			publish(func(s *State) { s.Level = level })
+	err := c.Recognize(ctx, cfg, endPause, func(recCtx context.Context, send func([]byte) error, ready func()) error {
+		// Capture follows both listening (user stopped speaking) and recCtx
+		// (provider finished early, e.g. EndPause or ErrSilence).
+		captureCtx, stopCapture := context.WithCancel(listening)
+		defer stopCapture()
+		stopOnRec := context.AfterFunc(recCtx, stopCapture)
+		defer stopOnRec()
+		return audio.Capture(captureCtx, cfg.Microphone, cfg.EchoCancel != "off", func(pcm []byte) error {
+			setLevel(audio.Level(pcm))
 			return send(pcm)
 		}, ready)
 	}, func(text string, stable int) {

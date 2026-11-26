@@ -1,10 +1,12 @@
+//go:build windows && amd64
+
 // Command kototype dictates into whatever text field has the focus.
 //
 // The icon and the Windows manifest (visual styles, per-monitor DPI) are
-// compiled into rsrc_windows_*.syso; regenerate them after changing the logo.
+// compiled into rsrc_windows_amd64.syso; regenerate it after changing the logo.
 //
 //go:generate go -C ../../tools run ./genicon ../assets/logo.svg ../assets/icon.png
-//go:generate go -C ../../tools tool go-winres simply --arch amd64,arm64 --icon ../assets/icon.png --manifest gui --file-description KotoType --product-name KotoType --out ../cmd/kototype/rsrc
+//go:generate go -C ../../tools tool go-winres simply --arch amd64 --icon ../assets/icon.png --manifest gui --file-description KotoType --product-name KotoType --out ../cmd/kototype/rsrc
 package main
 
 import (
@@ -23,7 +25,7 @@ import (
 	"github.com/KotoType/KotoType/internal/ui"
 )
 
-// version is set by build.sh.
+// version is injected via -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
@@ -63,6 +65,7 @@ func main() {
 			return cfg
 		},
 		OnState: ui.Update,
+		OnLevel: ui.SetLevel,
 	}
 	if err := desktop.Start(cfg.Hotkey, controller.Toggle); err != nil {
 		ui.Alert("初始化失败：" + err.Error())

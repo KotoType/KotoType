@@ -141,11 +141,11 @@ func styleFrame(hwnd uintptr, mica bool) bool {
 func themeChanged() {
 	loadTheme()
 	updateTestEditTheme()
-	settingsMica = styleFrame(settingsWnd, true)
+	settings.mica = styleFrame(settings.hwnd, true)
 	aboutMica = styleFrame(aboutWnd, true)
 	styleFrame(barWnd, false)
 	styleFrame(popupWnd, false)
-	for _, hwnd := range []uintptr{settingsWnd, aboutWnd, barWnd, popupWnd, testEditWnd, hideEditWnd} {
+	for _, hwnd := range []uintptr{settings.hwnd, aboutWnd, barWnd, popupWnd, settings.testEditWnd, settings.hideEditWnd} {
 		if hwnd != 0 {
 			invalidateRect.Call(hwnd, 0, 1)
 		}
