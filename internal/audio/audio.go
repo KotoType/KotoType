@@ -1,11 +1,11 @@
+//go:build windows
+
 // Package audio captures 16 kHz mono 16-bit PCM from a selectable microphone.
-// Each platform provides Devices and Capture in its own build-tagged file.
 package audio
 
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"math"
 )
 
@@ -14,8 +14,6 @@ type Device struct {
 	Name    string
 	Default bool
 }
-
-var ErrUnsupported = errors.New("当前平台尚未实现麦克风采集")
 
 // Level maps a PCM chunk's RMS to 0..1 on a rough dB scale for meters.
 func Level(pcm []byte) float64 {

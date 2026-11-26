@@ -2,13 +2,36 @@ package audio
 
 import (
 	"context"
+	"encoding/binary"
+	"math"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/KotoType/KotoType/internal/winapi"
 )
 
+func TestLevel(t *testing.T) {
+	if got := Level(nil); got != 0 {
+		t.Fatalf("Level(nil) = %v, want 0", got)
+	}
+	silent := make([]byte, 1280)
+	if got := Level(silent); got != 0 {
+		t.Fatalf("Level(silent) = %v, want 0", got)
+	}
+	full := make([]byte, 64)
+	for i := 0; i < len(full); i += 2 {
+		binary.LittleEndian.PutUint16(full[i:], uint16(math.MaxInt16))
+	}
+	if got := Level(full); got < 0.99 {
+		t.Fatalf("Level(full-scale) = %v, want ~1", got)
+	}
+}
+
 func TestAECCaptureAndDuck(t *testing.T) {
+	if os.Getenv("KOTOTYPE_LIVE_AUDIO") == "" {
+		t.Skip("set KOTOTYPE_LIVE_AUDIO=1 to run live audio hardware and volume ducking tests")
+	}
 	restore := Duck()
 	restore()
 

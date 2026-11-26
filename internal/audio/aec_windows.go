@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -87,52 +87,103 @@ func setPropI4(store *winapi.Object, pid uint32, vt uint16, val int32) error {
 	return nil
 }
 
-// aecMediaBuffer is a minimal COM IMediaBuffer implementation backed by a fixed
-// byte slice, allocated once per recording session.
+// aecMediaBuffer is a minimal COM IMediaBuffer allocated on the unmanaged COM
+// heap (CoTaskMemAlloc) so native Voice Capture DSP never writes into Go heap
+// memory and Go GC never moves or collects it.
 type aecMediaBuffer struct {
-	vtable *[6]uintptr
-	refs   int32
-	length uint32
-	data   []byte
+	vtable  *[6]uintptr
+	refs    int32
+	length  uint32
+	maxLen  uint32
+	_       uint32
+	dataPtr unsafe.Pointer
 }
 
-var aecBufVtable = [6]uintptr{
-	syscall.NewCallback(aecBufQI),
-	syscall.NewCallback(aecBufAddRef),
-	syscall.NewCallback(aecBufRelease),
-	syscall.NewCallback(aecBufSetLength),
-	syscall.NewCallback(aecBufGetMaxLength),
-	syscall.NewCallback(aecBufGetBufferAndLength),
+var (
+	aecBufVtable = [6]uintptr{
+		syscall.NewCallback(aecBufQI),
+		syscall.NewCallback(aecBufAddRef),
+		syscall.NewCallback(aecBufRelease),
+		syscall.NewCallback(aecBufSetLength),
+		syscall.NewCallback(aecBufGetMaxLength),
+		syscall.NewCallback(aecBufGetBufferAndLength),
+	}
+	// Maps unmanaged COM object addresses back to their typed pointers without
+	// converting arbitrary uintptr values to unsafe.Pointer inside callbacks.
+	aecBuffers sync.Map // map[uintptr]*aecMediaBuffer
+)
+
+func lookupAECBuf(this uintptr) *aecMediaBuffer {
+	v, ok := aecBuffers.Load(this)
+	if !ok {
+		return nil
+	}
+	return v.(*aecMediaBuffer)
 }
 
-func asPtr[T any](p uintptr) *T { return (*T)(*(*unsafe.Pointer)(unsafe.Pointer(&p))) }
+func allocAECBuffer(capacity uint32) (buf *aecMediaBuffer, cleanup func(), err error) {
+	hdrSize := unsafe.Sizeof(aecMediaBuffer{})
+	vtableSize := unsafe.Sizeof(aecBufVtable)
+	raw := winapi.AllocMem(hdrSize + vtableSize + uintptr(capacity))
+	if raw == nil {
+		return nil, nil, errors.New("分配回声消除缓冲区失败")
+	}
+	vt := (*[6]uintptr)(unsafe.Add(raw, hdrSize))
+	*vt = aecBufVtable
+	buf = (*aecMediaBuffer)(raw)
+	*buf = aecMediaBuffer{
+		vtable:  vt,
+		refs:    1,
+		maxLen:  capacity,
+		dataPtr: unsafe.Add(raw, hdrSize+vtableSize),
+	}
+	addr := uintptr(raw)
+	aecBuffers.Store(addr, buf)
+	return buf, func() {
+		aecBuffers.Delete(addr)
+		winapi.FreeMem(addr)
+	}, nil
+}
 
 func aecBufQI(this, riid, ppv uintptr) uintptr {
 	if ppv == 0 {
 		return 0x80004003 // E_POINTER
 	}
-	guid := *asPtr[windows.GUID](riid)
+	out := (*uintptr)(*(*unsafe.Pointer)(unsafe.Pointer(&ppv)))
+	if lookupAECBuf(this) == nil || riid == 0 {
+		*out = 0
+		return 0x80004002 // E_NOINTERFACE
+	}
+	guid := *(*windows.GUID)(*(*unsafe.Pointer)(unsafe.Pointer(&riid)))
 	iidUnknown := windows.GUID{Data4: [8]byte{0xc0, 0, 0, 0, 0, 0, 0, 0x46}}
 	if guid == iidUnknown || guid == iidMediaBuffer {
-		*asPtr[uintptr](ppv) = this
+		*out = this
 		aecBufAddRef(this)
 		return 0
 	}
-	*asPtr[uintptr](ppv) = 0
+	*out = 0
 	return 0x80004002 // E_NOINTERFACE
 }
 
 func aecBufAddRef(this uintptr) uintptr {
-	return uintptr(atomic.AddInt32(&asPtr[aecMediaBuffer](this).refs, 1))
+	b := lookupAECBuf(this)
+	if b == nil {
+		return 0
+	}
+	return uintptr(atomic.AddInt32(&b.refs, 1))
 }
 
 func aecBufRelease(this uintptr) uintptr {
-	return uintptr(atomic.AddInt32(&asPtr[aecMediaBuffer](this).refs, -1))
+	b := lookupAECBuf(this)
+	if b == nil {
+		return 0
+	}
+	return uintptr(atomic.AddInt32(&b.refs, -1))
 }
 
 func aecBufSetLength(this, cb uintptr) uintptr {
-	b := asPtr[aecMediaBuffer](this)
-	if uint32(cb) > uint32(len(b.data)) {
+	b := lookupAECBuf(this)
+	if b == nil || uint32(cb) > b.maxLen {
 		return 0x80070057 // E_INVALIDARG
 	}
 	b.length = uint32(cb)
@@ -143,17 +194,24 @@ func aecBufGetMaxLength(this, pcb uintptr) uintptr {
 	if pcb == 0 {
 		return 0x80004003
 	}
-	*asPtr[uint32](pcb) = uint32(len(asPtr[aecMediaBuffer](this).data))
+	b := lookupAECBuf(this)
+	if b == nil {
+		return 0x80004003
+	}
+	*(*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&pcb))) = b.maxLen
 	return 0
 }
 
 func aecBufGetBufferAndLength(this, ppBuf, pcb uintptr) uintptr {
-	b := asPtr[aecMediaBuffer](this)
+	b := lookupAECBuf(this)
+	if b == nil {
+		return 0x80004003
+	}
 	if ppBuf != 0 {
-		*asPtr[unsafe.Pointer](ppBuf) = unsafe.Pointer(&b.data[0])
+		*(*unsafe.Pointer)(*(*unsafe.Pointer)(unsafe.Pointer(&ppBuf))) = b.dataPtr
 	}
 	if pcb != 0 {
-		*asPtr[uint32](pcb) = b.length
+		*(*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&pcb))) = b.length
 	}
 	return 0
 }
@@ -231,6 +289,12 @@ func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks ch
 	stopSilent := keepRenderActive(e)
 	defer stopSilent()
 
+	buf, freeBuf, err := allocAECBuffer(16000 * 2 / 5)
+	if err != nil {
+		return err
+	}
+	defer freeBuf()
+
 	dmo, err := winapi.Create(&clsidWMAudioAEC, &iidMediaObject)
 	if err != nil {
 		return err
@@ -292,8 +356,6 @@ func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks ch
 
 	ready()
 	const chunkSize = 1280 // 40 ms
-	buf := &aecMediaBuffer{vtable: &aecBufVtable, refs: 1, data: make([]byte, 16000*2/5)}
-	defer runtime.KeepAlive(buf)
 	pending := make([]byte, 0, chunkSize*2)
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
@@ -313,7 +375,7 @@ func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks ch
 				return errors.New("回声消除采集中断")
 			}
 			if buf.length > 0 {
-				pending = append(pending, buf.data[:buf.length]...)
+				pending = append(pending, unsafe.Slice((*byte)(buf.dataPtr), buf.length)...)
 			}
 			if out.Status&dmoOutputDataPending == 0 {
 				break

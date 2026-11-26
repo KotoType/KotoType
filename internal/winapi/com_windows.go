@@ -1,5 +1,7 @@
+//go:build windows && amd64
+
 // Package winapi holds the small amount of raw COM plumbing shared by the
-// Windows implementations. Everything goes through syscall; no cgo.
+// Windows amd64 implementations. Everything goes through syscall; no cgo.
 package winapi
 
 import (
@@ -16,6 +18,7 @@ var (
 	coInitializeEx  = ole32.NewProc("CoInitializeEx")
 	coUninitialize  = ole32.NewProc("CoUninitialize")
 	coCreate        = ole32.NewProc("CoCreateInstance")
+	coTaskMemAlloc  = ole32.NewProc("CoTaskMemAlloc")
 	coTaskMemFree   = ole32.NewProc("CoTaskMemFree")
 	propClear       = ole32.NewProc("PropVariantClear")
 	variantClear    = oleaut32.NewProc("VariantClear")
@@ -63,6 +66,13 @@ func Create(clsid, iid *windows.GUID) (*Object, error) {
 		return nil, HRError("CoCreateInstance", hr)
 	}
 	return o, nil
+}
+
+// AllocMem allocates unmanaged memory outside the Go heap via CoTaskMemAlloc.
+func AllocMem(size uintptr) unsafe.Pointer {
+	p, _, _ := coTaskMemAlloc.Call(size)
+	// Return through unsafe.Pointer conversion from a fresh C-heap address.
+	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
 }
 
 // FreeMem releases a buffer allocated with CoTaskMemAlloc.

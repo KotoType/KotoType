@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -12,6 +13,12 @@ import (
 
 	"github.com/KotoType/KotoType/internal/winapi"
 )
+
+var aecFallback atomic.Bool
+
+// AECFallback reports whether the latest capture requested echo cancellation
+// but had to fall back to plain WASAPI.
+func AECFallback() bool { return aecFallback.Load() }
 
 var (
 	clsidEnumerator = windows.GUID{Data1: 0xbcde0395, Data2: 0xe52f, Data3: 0x467c, Data4: [8]byte{0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}}
@@ -117,6 +124,7 @@ func Devices() ([]Device, error) {
 // ends. When echoCancel is true, Windows Voice Capture DSP (AEC) is attempted
 // first and transparently falls back to plain WASAPI if unavailable.
 func Capture(ctx context.Context, deviceID string, echoCancel bool, send func([]byte) error, ready func()) error {
+	aecFallback.Store(false)
 	return pump(ctx, send, func(ctx context.Context, chunks chan<- []byte) error {
 		return withEnumerator(func(e *winapi.Object) error {
 			if echoCancel {
@@ -128,6 +136,7 @@ func Capture(ctx context.Context, deviceID string, echoCancel bool, send func([]
 				if started || err == nil {
 					return err
 				}
+				aecFallback.Store(true)
 			}
 			return record(ctx, e, deviceID, chunks, ready)
 		})
