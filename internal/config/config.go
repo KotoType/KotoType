@@ -5,6 +5,7 @@ package config
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -196,7 +197,14 @@ func Load() (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	return c, json.Unmarshal(data, &c)
+	if err := json.Unmarshal(data, &c); err != nil {
+		backup := p + ".corrupt"
+		if os.WriteFile(backup, data, 0o644) == nil {
+			return Config{}, fmt.Errorf("配置文件格式损坏，已备份为 %s：%w", filepath.Base(backup), err)
+		}
+		return Config{}, fmt.Errorf("配置文件格式损坏：%w", err)
+	}
+	return c, nil
 }
 
 func Save(c Config) error {

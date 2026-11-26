@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -122,10 +121,12 @@ type Manifest struct {
 	Fields  []Field `json:"fields,omitempty"`
 }
 
-// Info pairs a discovered provider's manifest with its executable path.
+// Info pairs a discovered provider's manifest with its executable path and file fingerprint.
 type Info struct {
 	Manifest
-	Path string
+	Path    string
+	Size    int64
+	ModTime int64
 }
 
 // Request is the first JSON line written to `<plugin> --recognize` stdin.
@@ -174,7 +175,21 @@ func Discover() []Info { return DiscoverIn(SearchDirs()) }
 
 // DiscoverIn scans dirs in order and returns all valid provider manifests.
 func DiscoverIn(dirs []string) []Info {
+	list, _ := scanProviders(dirs, nil)
+	return list
+}
+
+func fileFingerprint(path string) (size, modTime int64, ok bool) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() {
+		return 0, 0, false
+	}
+	return fi.Size(), fi.ModTime().UnixNano(), true
+}
+
+func scanProviders(dirs []string, prev map[string]probedManifest) ([]Info, map[string]probedManifest) {
 	seen := map[string]bool{}
+	nextProbed := map[string]probedManifest{}
 	var list []Info
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
@@ -187,26 +202,44 @@ func DiscoverIn(dirs []string) []Info {
 			}
 			name := e.Name()
 			low := strings.ToLower(name)
-			if !strings.HasPrefix(low, "kototype-provider-") {
-				continue
-			}
-			if runtime.GOOS == "windows" && !strings.HasSuffix(low, ".exe") {
+			if !strings.HasPrefix(low, "kototype-provider-") || !strings.HasSuffix(low, ".exe") {
 				continue
 			}
 			full := filepath.Join(dir, name)
-			m, err := probeManifest(full)
-			if err != nil || m.ID == "" || seen[m.ID] {
+			size, modTime, ok := fileFingerprint(full)
+			if !ok {
 				continue
 			}
-			seen[m.ID] = true
-			if m.Name == "" {
-				m.Name = m.ID
+			key := strings.ToLower(full)
+			entry, hit := prev[key]
+			if !hit || entry.size != size || entry.modTime != modTime {
+				mf, pErr := probeManifest(full)
+				entry = probedManifest{
+					size:     size,
+					modTime:  modTime,
+					manifest: mf,
+					valid:    pErr == nil && mf.ID != "",
+				}
 			}
-			list = append(list, Info{Manifest: m, Path: full})
+			nextProbed[key] = entry
+			if !entry.valid || seen[entry.manifest.ID] {
+				continue
+			}
+			seen[entry.manifest.ID] = true
+			mf := entry.manifest
+			if mf.Name == "" {
+				mf.Name = mf.ID
+			}
+			list = append(list, Info{
+				Manifest: mf,
+				Path:     full,
+				Size:     size,
+				ModTime:  modTime,
+			})
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
-	return list
+	return list, nextProbed
 }
 
 func probeManifest(exePath string) (Manifest, error) {
@@ -364,6 +397,8 @@ type Manager struct {
 type serveProc struct {
 	id        string
 	path      string
+	size      int64
+	modTime   int64
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
 	stderr    *tailBuffer
@@ -371,6 +406,13 @@ type serveProc struct {
 	exited    chan struct{}
 	closing   chan struct{}
 	closeOnce sync.Once
+}
+
+func (p *serveProc) matches(info Info) bool {
+	return p != nil &&
+		strings.EqualFold(p.path, info.Path) &&
+		p.size == info.Size &&
+		p.modTime == info.ModTime
 }
 
 // NewManager creates a provider manager using the default SearchDirs.
@@ -388,62 +430,31 @@ func (m *Manager) Discover() []Info {
 	}
 	m.mu.Unlock()
 
-	seen := map[string]bool{}
-	nextProbed := map[string]probedManifest{}
-	var list []Info
-	for _, dir := range m.searchDirs() {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
-			}
-			name := e.Name()
-			low := strings.ToLower(name)
-			if !strings.HasPrefix(low, "kototype-provider-") {
-				continue
-			}
-			if runtime.GOOS == "windows" && !strings.HasSuffix(low, ".exe") {
-				continue
-			}
-			full := filepath.Join(dir, name)
-			key := strings.ToLower(full)
-			fi, err := e.Info()
-			if err != nil {
-				continue
-			}
-			size, modTime := fi.Size(), fi.ModTime().UnixNano()
-			entry, hit := prev[key]
-			if !hit || entry.size != size || entry.modTime != modTime {
-				mf, pErr := probeManifest(full)
-				entry = probedManifest{
-					size:     size,
-					modTime:  modTime,
-					manifest: mf,
-					valid:    pErr == nil && mf.ID != "",
-				}
-			}
-			nextProbed[key] = entry
-			if !entry.valid || seen[entry.manifest.ID] {
-				continue
-			}
-			seen[entry.manifest.ID] = true
-			mf := entry.manifest
-			if mf.Name == "" {
-				mf.Name = mf.ID
-			}
-			list = append(list, Info{Manifest: mf, Path: full})
-		}
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+	list, nextProbed := scanProviders(m.searchDirs(), prev)
 
 	m.mu.Lock()
 	m.probed = nextProbed
 	m.cached = list
 	m.hasCached = true
+	var stale *serveProc
+	if m.proc != nil {
+		matched := false
+		for _, info := range list {
+			if info.Serve && m.proc.matches(info) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			stale = m.proc
+			m.proc = nil
+		}
+	}
 	m.mu.Unlock()
+
+	if stale != nil {
+		stale.stop()
+	}
 	return list
 }
 
@@ -487,6 +498,10 @@ func (p *serveProc) stop() {
 }
 
 func startServe(info Info) (*serveProc, error) {
+	size, modTime := info.Size, info.ModTime
+	if s, mt, ok := fileFingerprint(info.Path); ok {
+		size, modTime = s, mt
+	}
 	cmd := exec.Command(info.Path, "--serve")
 	hideWindow(cmd)
 	stderr := &tailBuffer{limit: 4096}
@@ -505,6 +520,8 @@ func startServe(info Info) (*serveProc, error) {
 	p := &serveProc{
 		id:      info.ID,
 		path:    info.Path,
+		size:    size,
+		modTime: modTime,
 		cmd:     cmd,
 		stdin:   stdin,
 		stderr:  stderr,
@@ -513,25 +530,32 @@ func startServe(info Info) (*serveProc, error) {
 		closing: make(chan struct{}),
 	}
 	go func() {
-		defer close(p.events)
 		defer close(p.exited)
+		defer close(p.events)
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scan:
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if line == "" {
 				continue
 			}
 			var ev Event
-			if json.Unmarshal([]byte(line), &ev) == nil {
-				select {
-				case p.events <- ev:
-				case <-p.closing:
-					_ = cmd.Wait()
-					return
-				}
+			if json.Unmarshal([]byte(line), &ev) != nil {
+				continue
+			}
+			select {
+			case <-p.closing:
+				break scan
+			default:
+			}
+			select {
+			case p.events <- ev:
+			case <-p.closing:
+				break scan
 			}
 		}
+		_ = stdout.Close()
 		_ = cmd.Wait()
 	}()
 	return p, nil
@@ -546,12 +570,20 @@ func (m *Manager) Ensure(id string) (*serveProc, error) {
 		m.Close()
 		return nil, errors.New("未找到语音识别模块，请将 kototype-provider-*.exe 放入 providers 目录")
 	}
+	if diskSize, diskModTime, statOK := fileFingerprint(info.Path); !statOK || diskSize != info.Size || diskModTime != info.ModTime {
+		m.Discover()
+		info, ok = m.Resolve(id)
+		if !ok {
+			m.Close()
+			return nil, errors.New("未找到语音识别模块，请将 kototype-provider-*.exe 放入 providers 目录")
+		}
+	}
 	if !info.Serve {
 		m.Close()
 		return nil, nil
 	}
 	m.mu.Lock()
-	if m.proc != nil && m.proc.path == info.Path && m.proc.alive() {
+	if m.proc != nil && m.proc.matches(info) && m.proc.alive() {
 		p := m.proc
 		m.mu.Unlock()
 		return p, nil
@@ -570,14 +602,22 @@ func (m *Manager) Ensure(id string) (*serveProc, error) {
 	}
 	m.mu.Lock()
 	if m.proc != nil {
-		// Another Ensure raced ahead; keep the newer one.
-		existing := m.proc
-		m.mu.Unlock()
-		p.stop()
-		return existing, nil
+		if m.proc.matches(info) && m.proc.alive() {
+			// Another Ensure raced ahead with the same binary; keep it.
+			existing := m.proc
+			m.mu.Unlock()
+			p.stop()
+			return existing, nil
+		}
+		old = m.proc
+	} else {
+		old = nil
 	}
 	m.proc = p
 	m.mu.Unlock()
+	if old != nil {
+		old.stop()
+	}
 	return p, nil
 }
 
@@ -620,6 +660,12 @@ func (m *Manager) Recognize(ctx context.Context, providerID string, req Request,
 	if err != nil {
 		return err
 	}
+	if p == nil {
+		if cur, ok := m.Resolve(providerID); ok {
+			return Recognize(ctx, cur.Path, req, record, onText, ready)
+		}
+		return errors.New("未找到语音识别模块，请将 kototype-provider-*.exe 放入 providers 目录")
+	}
 
 	// Drain any stale events left over from a previous timed-out session.
 	restarted := false
@@ -636,6 +682,9 @@ drain:
 				p, err = m.Ensure(info.ID)
 				if err != nil {
 					return err
+				}
+				if p == nil {
+					return errors.New("识别模块不支持常驻模式")
 				}
 			}
 		default:
@@ -655,6 +704,9 @@ drain:
 		p, err = m.Ensure(info.ID)
 		if err != nil {
 			return err
+		}
+		if p == nil {
+			return errors.New("识别模块不支持常驻模式")
 		}
 		p.stderr.Reset()
 		if _, err := p.stdin.Write(startLine); err != nil {

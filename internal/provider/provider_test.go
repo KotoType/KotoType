@@ -94,6 +94,14 @@ func runMockProvider(mode string) {
 				cur = Request{}
 				emitted = false
 				_ = json.Unmarshal([]byte(strings.TrimPrefix(cmd, "start ")), &cur)
+				if cur.Options["mode"] == "flood" {
+					payload := `{"text":"` + strings.Repeat("x", 120) + `","stable":1}` + "\n"
+					for range 4000 {
+						if _, wErr := io.WriteString(os.Stdout, payload); wErr != nil {
+							break
+						}
+					}
+				}
 			case strings.HasPrefix(cmd, "pcm "):
 				n, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(cmd, "pcm ")))
 				buf := make([]byte, n)
@@ -359,5 +367,162 @@ func TestManagerDiscoverCachesByFileFingerprint(t *testing.T) {
 	}
 	if n := countProbes(); n != 2 {
 		t.Fatalf("expected 2 manifest probes after mtime update, got %d", n)
+	}
+}
+
+func copyMockProvider(t *testing.T, provDir, id string, extra []byte) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(provDir, "kototype-provider-"+id+".exe")
+	src, err := os.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		t.Fatal(err)
+	}
+	if len(extra) > 0 {
+		if _, err := dst.Write(extra); err != nil {
+			dst.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestManagerHotReloadsReplacedServeBinary(t *testing.T) {
+	t.Setenv(envMockMode, modeServe)
+
+	t.Run("DiscoverStopsStaleOnMtimeChange", func(t *testing.T) {
+		provDir := filepath.Join(t.TempDir(), "providers")
+		if err := os.MkdirAll(provDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exe := copyMockProvider(t, provDir, "mock", nil)
+
+		mgr := &Manager{searchDirs: func() []string { return []string{provDir} }}
+		defer mgr.Close()
+
+		p1, err := mgr.Ensure("mock")
+		if err != nil || p1 == nil {
+			t.Fatalf("first Ensure: p=%v err=%v", p1, err)
+		}
+		pid1 := p1.cmd.Process.Pid
+
+		// Touch mtime on the binary and rescan via Discover().
+		next := time.Now().Add(10 * time.Second)
+		if err := os.Chtimes(exe, next, next); err != nil {
+			t.Fatal(err)
+		}
+		list := mgr.Discover()
+		if len(list) != 1 || list[0].Size <= 0 || list[0].ModTime == 0 {
+			t.Fatalf("Discover after mtime update = %+v", list)
+		}
+		if p1.alive() {
+			t.Fatal("Discover did not stop stale serveProc after mtime change")
+		}
+
+		p2, err := mgr.Ensure("mock")
+		if err != nil || p2 == nil {
+			t.Fatalf("second Ensure: p=%v err=%v", p2, err)
+		}
+		if p2.cmd.Process.Pid == pid1 {
+			t.Fatalf("expected new PID after mtime reload, still got %d", pid1)
+		}
+	})
+
+	t.Run("EnsureReplacesStaleOnBinaryOverwrite", func(t *testing.T) {
+		tmp := t.TempDir()
+		provDir := filepath.Join(tmp, "providers")
+		if err := os.MkdirAll(provDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exe := copyMockProvider(t, provDir, "mock", nil)
+
+		mgr := &Manager{searchDirs: func() []string { return []string{provDir} }}
+		defer mgr.Close()
+
+		p1, err := mgr.Ensure("mock")
+		if err != nil || p1 == nil {
+			t.Fatalf("first Ensure: p=%v err=%v", p1, err)
+		}
+		pid1 := p1.cmd.Process.Pid
+
+		// Simulate in-place upgrade on Windows: rename running exe aside and drop a new binary with different size/mtime.
+		backup := filepath.Join(tmp, "mock.old.exe")
+		if err := os.Rename(exe, backup); err != nil {
+			t.Fatal(err)
+		}
+		copyMockProvider(t, provDir, "mock", []byte("updated-overlay"))
+
+		// Without calling Discover(), Ensure() must detect the changed fingerprint on disk and restart.
+		p2, err := mgr.Ensure("mock")
+		if err != nil || p2 == nil {
+			t.Fatalf("Ensure after replace: p=%v err=%v", p2, err)
+		}
+		if p1.alive() {
+			t.Fatal("stale serveProc still alive after Ensure hot-reload")
+		}
+		if p2.cmd.Process.Pid == pid1 {
+			t.Fatalf("expected new PID after binary replacement, still got %d", pid1)
+		}
+
+		// Subsequent Ensure() must reuse p2 without restarting again.
+		p3, err := mgr.Ensure("mock")
+		if err != nil || p3 != p2 {
+			t.Fatalf("subsequent Ensure did not reuse updated proc: p3=%p p2=%p err=%v", p3, p2, err)
+		}
+	})
+}
+
+func TestServeProcStopFastWhenEventsFull(t *testing.T) {
+	t.Setenv(envMockMode, modeServe)
+	provDir := filepath.Join(t.TempDir(), "providers")
+	if err := os.MkdirAll(provDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stageMockProvider(t, provDir, "mock")
+
+	mgr := &Manager{searchDirs: func() []string { return []string{provDir} }}
+	defer mgr.Close()
+
+	p, err := mgr.Ensure("mock")
+	if err != nil || p == nil {
+		t.Fatalf("Ensure: p=%v err=%v", p, err)
+	}
+	if _, err := p.stdin.Write([]byte("start {\"options\":{\"mode\":\"flood\"}}\n")); err != nil {
+		t.Fatalf("write flood start: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(p.events) < cap(p.events) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for p.events to fill (%d/%d)", len(p.events), cap(p.events))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Let the child fill the OS stdout pipe buffer and block on Write.
+	time.Sleep(30 * time.Millisecond)
+
+	start := time.Now()
+	mgr.Close()
+	elapsed := time.Since(start)
+	if p.alive() {
+		t.Fatal("serveProc still alive after Close")
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("serveProc.stop() took %v with full events buffer, want fast shutdown (<500ms)", elapsed)
 	}
 }
