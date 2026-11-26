@@ -31,8 +31,55 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"github.com/KotoType/KotoType/internal/config"
 )
+
+// tailBuffer keeps the last limit bytes written to a provider's stderr so
+// unexpected exits surface actionable diagnostics without unbounded growth.
+type tailBuffer struct {
+	mu    sync.Mutex
+	buf   []byte
+	limit int
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.limit {
+		b.buf = append(b.buf[:0], p[len(p)-b.limit:]...)
+		return len(p), nil
+	}
+	if over := len(b.buf) + len(p) - b.limit; over > 0 {
+		b.buf = append(b.buf[:0], b.buf[over:]...)
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *tailBuffer) Reset() {
+	b.mu.Lock()
+	b.buf = b.buf[:0]
+	b.mu.Unlock()
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(string(b.buf))
+}
+
+func isPipeClosed(err error) bool {
+	return errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_NO_DATA) ||
+		errors.Is(err, syscall.EPIPE)
+}
 
 // hideWindow prevents console flashes when launching provider subprocesses.
 func hideWindow(cmd *exec.Cmd) {
@@ -58,11 +105,12 @@ type Condition struct {
 
 // Field describes one provider-specific setting rendered dynamically in the UI.
 type Field struct {
-	Key     string          `json:"key"`
-	Label   string          `json:"label"`
-	Type    string          `json:"type,omitempty"` // "select" (default)
-	Choices []config.Choice `json:"choices,omitempty"`
-	When    *Condition      `json:"when,omitempty"`
+	Key         string          `json:"key"`
+	Label       string          `json:"label"`
+	Type        string          `json:"type,omitempty"` // "select" (default), "text", "password"
+	Placeholder string          `json:"placeholder,omitempty"`
+	Choices     []config.Choice `json:"choices,omitempty"`
+	When        *Condition      `json:"when,omitempty"`
 }
 
 // Manifest is returned by `<plugin> --manifest`.
@@ -197,6 +245,8 @@ func Resolve(list []Info, id string) (Info, bool) {
 func Recognize(ctx context.Context, exePath string, req Request, record Recorder, onText func(text string, stable int), ready func()) error {
 	cmd := exec.CommandContext(ctx, exePath, "--recognize")
 	hideWindow(cmd)
+	stderr := &tailBuffer{limit: 4096}
+	cmd.Stderr = stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("初始化识别模块输入失败：%w", err)
@@ -278,13 +328,23 @@ func Recognize(ctx context.Context, exePath string, req Request, record Recorder
 		return evErr
 	}
 	// Broken pipe on stdin is expected when the provider ended early (e.g. EndPause).
-	if recErr != nil && !errors.Is(recErr, os.ErrClosed) && !strings.Contains(strings.ToLower(recErr.Error()), "pipe") && !strings.Contains(strings.ToLower(recErr.Error()), "closed") {
+	if recErr != nil && !isPipeClosed(recErr) {
 		return recErr
 	}
 	if waitErr != nil {
+		if detail := stderr.String(); detail != "" {
+			return fmt.Errorf("识别模块异常退出：%w（%s）", waitErr, detail)
+		}
 		return fmt.Errorf("识别模块异常退出：%w", waitErr)
 	}
 	return nil
+}
+
+type probedManifest struct {
+	size     int64
+	modTime  int64
+	manifest Manifest
+	valid    bool
 }
 
 // Manager caches discovered providers and keeps the active provider process
@@ -295,6 +355,7 @@ type Manager struct {
 	mu        sync.Mutex
 	cached    []Info
 	hasCached bool
+	probed    map[string]probedManifest
 	proc      *serveProc
 
 	sessionMu sync.Mutex // Serializes recognition sessions on the persistent pipe.
@@ -305,6 +366,7 @@ type serveProc struct {
 	path      string
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
+	stderr    *tailBuffer
 	events    chan Event
 	exited    chan struct{}
 	closing   chan struct{}
@@ -316,10 +378,69 @@ func NewManager() *Manager {
 	return &Manager{searchDirs: SearchDirs}
 }
 
-// Discover rescans installed providers and refreshes the cached list.
+// Discover rescans installed providers and refreshes the cached list, only
+// re-probing executables whose file size or modification time changed.
 func (m *Manager) Discover() []Info {
-	list := DiscoverIn(m.searchDirs())
 	m.mu.Lock()
+	prev := make(map[string]probedManifest, len(m.probed))
+	for k, v := range m.probed {
+		prev[k] = v
+	}
+	m.mu.Unlock()
+
+	seen := map[string]bool{}
+	nextProbed := map[string]probedManifest{}
+	var list []Info
+	for _, dir := range m.searchDirs() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			low := strings.ToLower(name)
+			if !strings.HasPrefix(low, "kototype-provider-") {
+				continue
+			}
+			if runtime.GOOS == "windows" && !strings.HasSuffix(low, ".exe") {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			key := strings.ToLower(full)
+			fi, err := e.Info()
+			if err != nil {
+				continue
+			}
+			size, modTime := fi.Size(), fi.ModTime().UnixNano()
+			entry, hit := prev[key]
+			if !hit || entry.size != size || entry.modTime != modTime {
+				mf, pErr := probeManifest(full)
+				entry = probedManifest{
+					size:     size,
+					modTime:  modTime,
+					manifest: mf,
+					valid:    pErr == nil && mf.ID != "",
+				}
+			}
+			nextProbed[key] = entry
+			if !entry.valid || seen[entry.manifest.ID] {
+				continue
+			}
+			seen[entry.manifest.ID] = true
+			mf := entry.manifest
+			if mf.Name == "" {
+				mf.Name = mf.ID
+			}
+			list = append(list, Info{Manifest: mf, Path: full})
+		}
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
+
+	m.mu.Lock()
+	m.probed = nextProbed
 	m.cached = list
 	m.hasCached = true
 	m.mu.Unlock()
@@ -368,6 +489,8 @@ func (p *serveProc) stop() {
 func startServe(info Info) (*serveProc, error) {
 	cmd := exec.Command(info.Path, "--serve")
 	hideWindow(cmd)
+	stderr := &tailBuffer{limit: 4096}
+	cmd.Stderr = stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("初始化识别模块输入失败：%w", err)
@@ -384,6 +507,7 @@ func startServe(info Info) (*serveProc, error) {
 		path:    info.Path,
 		cmd:     cmd,
 		stdin:   stdin,
+		stderr:  stderr,
 		events:  make(chan Event, 64),
 		exited:  make(chan struct{}),
 		closing: make(chan struct{}),
@@ -523,6 +647,7 @@ drain:
 	if err != nil {
 		return err
 	}
+	p.stderr.Reset()
 	startLine := append(append([]byte("start "), header...), '\n')
 	if _, err := p.stdin.Write(startLine); err != nil {
 		// Process died while idle; restart once and retry.
@@ -531,6 +656,7 @@ drain:
 		if err != nil {
 			return err
 		}
+		p.stderr.Reset()
 		if _, err := p.stdin.Write(startLine); err != nil {
 			m.dropProc(p)
 			return fmt.Errorf("发送识别参数失败：%w", err)
@@ -563,7 +689,11 @@ drain:
 		providerDone.Store(true)
 		recCancel()
 		if lastErr == nil {
-			lastErr = errors.New("识别模块意外断开")
+			if detail := p.stderr.String(); detail != "" {
+				lastErr = fmt.Errorf("识别模块意外断开：%s", detail)
+			} else {
+				lastErr = errors.New("识别模块意外断开")
+			}
 		}
 		readDone <- lastErr
 	}()

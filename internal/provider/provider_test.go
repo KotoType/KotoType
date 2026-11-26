@@ -1,63 +1,172 @@
 package provider
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
-func buildMockProvider(t *testing.T, provDir, id, src string) string {
-	t.Helper()
-	srcDir := filepath.Join(t.TempDir(), "src")
-	if err := os.MkdirAll(srcDir, 0o755); err != nil {
-		t.Fatal(err)
+const (
+	envMockMode  = "KOTOTYPE_TEST_MOCK_MODE"
+	envProbeLog  = "KOTOTYPE_TEST_PROBE_LOG"
+	modeOneShot  = "oneshot"
+	modeServe    = "serve"
+	modeCrash    = "crash"
+	modeCrashSrv = "crash_serve"
+)
+
+// TestMain lets the compiled test binary act as a mock provider executable when
+// KOTOTYPE_TEST_MOCK_MODE is set, avoiding slow nested `go build` invocations.
+func TestMain(m *testing.M) {
+	if mode := os.Getenv(envMockMode); mode != "" {
+		runMockProvider(mode)
+		return
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(src), 0o644); err != nil {
+	os.Exit(m.Run())
+}
+
+func runMockProvider(mode string) {
+	arg := ""
+	if len(os.Args) > 1 {
+		arg = os.Args[1]
+	}
+	if arg == "--manifest" {
+		if logPath := os.Getenv(envProbeLog); logPath != "" {
+			if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				_, _ = f.WriteString("probe\n")
+				_ = f.Close()
+			}
+		}
+		switch mode {
+		case modeOneShot, modeCrash:
+			fmt.Println(`{"id":"mock","name":"Mock Provider","version":"0.1.0","fields":[{"key":"lang","label":"语言","choices":[{"value":"","name":"默认"}]},{"key":"secret","label":"密钥","type":"password","placeholder":"输入密钥"}]}`)
+		case modeServe, modeCrashSrv:
+			fmt.Println(`{"id":"mock","name":"Mock Serve","version":"0.2.0","serve":true}`)
+		}
+		os.Exit(0)
+	}
+
+	switch mode {
+	case modeOneShot:
+		if arg == "--serve" {
+			os.Exit(2)
+		}
+		r := bufio.NewReader(os.Stdin)
+		_, _ = r.ReadBytes('\n')
+		_, _ = io.Copy(io.Discard, r)
+		fmt.Println(`{"text":"hello","stable":5}`)
+		os.Exit(0)
+
+	case modeCrash:
+		fmt.Fprintln(os.Stderr, "mock provider fatal diagnostic")
+		os.Exit(3)
+
+	case modeCrashSrv:
+		r := bufio.NewReader(os.Stdin)
+		_, _ = r.ReadString('\n') // Consume "start ..."
+		fmt.Fprintln(os.Stderr, "serve worker exploded")
+		os.Exit(4)
+
+	case modeServe:
+		r := bufio.NewReader(os.Stdin)
+		pid := os.Getpid()
+		total := 0
+		var cur Request
+		emitted := false
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil && len(line) == 0 {
+				os.Exit(0)
+			}
+			cmd := strings.TrimRight(line, "\r\n")
+			switch {
+			case strings.HasPrefix(cmd, "start "):
+				total = 0
+				cur = Request{}
+				emitted = false
+				_ = json.Unmarshal([]byte(strings.TrimPrefix(cmd, "start ")), &cur)
+			case strings.HasPrefix(cmd, "pcm "):
+				n, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(cmd, "pcm ")))
+				buf := make([]byte, n)
+				if _, rErr := io.ReadFull(r, buf); rErr != nil {
+					os.Exit(0)
+				}
+				total += n
+				if !emitted && cur.Options["mode"] == "early_done" {
+					emitted = true
+					fmt.Printf("{\"text\":\"auto\",\"stable\":4}\n{\"done\":true}\n")
+				} else if !emitted && cur.Options["mode"] == "silence" {
+					emitted = true
+					fmt.Println("{\"silence\":true,\"done\":true}")
+				}
+			case cmd == "end":
+				if !emitted {
+					emitted = true
+					fmt.Printf("{\"text\":\"pid=%d bytes=%d\",\"stable\":1,\"done\":true}\n", pid, total)
+				}
+			case cmd == "cancel":
+				if !emitted {
+					emitted = true
+					fmt.Println("{\"done\":true}")
+				}
+			}
+		}
+	}
+	os.Exit(1)
+}
+
+func stageMockProvider(t *testing.T, provDir, id string) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
 	out := filepath.Join(provDir, "kototype-provider-"+id+".exe")
-	cmd := exec.Command("go", "build", "-o", out, filepath.Join(srcDir, "main.go"))
-	if msg, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("build mock provider %s: %v\n%s", id, err, msg)
+	if err := os.Link(self, out); err == nil {
+		return out
+	}
+	src, err := os.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		t.Fatal(err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatal(err)
 	}
 	return out
 }
 
 func TestDiscoverAndRecognizeMockProvider(t *testing.T) {
+	t.Setenv(envMockMode, modeOneShot)
 	provDir := filepath.Join(t.TempDir(), "providers")
 	if err := os.MkdirAll(provDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mockSrc := `package main
-import (
-	"bufio"
-	"fmt"
-	"io"
-	"os"
-)
-func main() {
-	if len(os.Args) > 1 && os.Args[1] == "--manifest" {
-		fmt.Println(` + "`" + `{"id":"mock","name":"Mock Provider","version":"0.1.0","fields":[{"key":"lang","label":"语言","choices":[{"value":"","name":"默认"}]}]}` + "`" + `)
-		return
-	}
-	if len(os.Args) > 1 && os.Args[1] == "--serve" {
-		os.Exit(2)
-	}
-	r := bufio.NewReader(os.Stdin)
-	_, _ = r.ReadBytes('\n')
-	_, _ = io.Copy(io.Discard, r)
-	fmt.Println(` + "`" + `{"text":"hello","stable":5}` + "`" + `)
-}
-`
-	buildMockProvider(t, provDir, "mock", mockSrc)
+	stageMockProvider(t, provDir, "mock")
 
 	list := DiscoverIn([]string{provDir})
-	if len(list) != 1 || list[0].ID != "mock" || list[0].Serve || len(list[0].Fields) != 1 {
+	if len(list) != 1 || list[0].ID != "mock" || list[0].Serve || len(list[0].Fields) != 2 {
 		t.Fatalf("unexpected providers: %+v", list)
+	}
+	if list[0].Fields[1].Type != "password" || list[0].Fields[1].Placeholder != "输入密钥" {
+		t.Fatalf("unexpected password field: %+v", list[0].Fields[1])
 	}
 	// Manager must seamlessly fall back to --recognize when manifest.Serve is false.
 	mgr := &Manager{searchDirs: func() []string { return []string{provDir} }}
@@ -79,75 +188,12 @@ func main() {
 }
 
 func TestManagerPersistentServe(t *testing.T) {
+	t.Setenv(envMockMode, modeServe)
 	provDir := filepath.Join(t.TempDir(), "providers")
 	if err := os.MkdirAll(provDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	mockSrc := `package main
-import (
-	"bufio"
-	"encoding/json"
-	"fmt"
-	"io"
-	"os"
-	"strconv"
-	"strings"
-)
-type req struct {
-	Options    map[string]string ` + "`json:\"options\"`" + `
-	EndPauseMs int64             ` + "`json:\"end_pause_ms\"`" + `
-}
-func main() {
-	if len(os.Args) > 1 && os.Args[1] == "--manifest" {
-		fmt.Println(` + "`" + `{"id":"mock","name":"Mock Serve","version":"0.2.0","serve":true}` + "`" + `)
-		return
-	}
-	r := bufio.NewReader(os.Stdin)
-	pid := os.Getpid()
-	total := 0
-	var cur req
-	emitted := false
-	for {
-		line, err := r.ReadString('\n')
-		if err != nil && len(line) == 0 {
-			return
-		}
-		cmd := strings.TrimRight(line, "\r\n")
-		switch {
-		case strings.HasPrefix(cmd, "start "):
-			total = 0
-			cur = req{}
-			emitted = false
-			_ = json.Unmarshal([]byte(strings.TrimPrefix(cmd, "start ")), &cur)
-		case strings.HasPrefix(cmd, "pcm "):
-			n, _ := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(cmd, "pcm ")))
-			buf := make([]byte, n)
-			if _, rErr := io.ReadFull(r, buf); rErr != nil {
-				return
-			}
-			total += n
-			if !emitted && cur.Options["mode"] == "early_done" {
-				emitted = true
-				fmt.Printf("{\"text\":\"auto\",\"stable\":4}\n{\"done\":true}\n")
-			} else if !emitted && cur.Options["mode"] == "silence" {
-				emitted = true
-				fmt.Println("{\"silence\":true,\"done\":true}")
-			}
-		case cmd == "end":
-			if !emitted {
-				emitted = true
-				fmt.Printf("{\"text\":\"pid=%d bytes=%d\",\"stable\":1,\"done\":true}\n", pid, total)
-			}
-		case cmd == "cancel":
-			if !emitted {
-				emitted = true
-				fmt.Println("{\"done\":true}")
-			}
-		}
-	}
-}
-`
-	buildMockProvider(t, provDir, "mock", mockSrc)
+	stageMockProvider(t, provDir, "mock")
 
 	mgr := &Manager{searchDirs: func() []string { return []string{provDir} }}
 	defer mgr.Close()
@@ -219,5 +265,99 @@ func main() {
 	)
 	if !errors.Is(err, ErrSilence) {
 		t.Fatalf("silence event: got err=%v, want ErrSilence", err)
+	}
+}
+
+func TestRecognizeAndServeCaptureStderr(t *testing.T) {
+	t.Run("OneShotStderr", func(t *testing.T) {
+		t.Setenv(envMockMode, modeCrash)
+		provDir := filepath.Join(t.TempDir(), "providers")
+		if err := os.MkdirAll(provDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exe := stageMockProvider(t, provDir, "mock")
+		err := Recognize(context.Background(), exe, Request{},
+			func(ctx context.Context, send func([]byte) error, ready func()) error {
+				ready()
+				return nil
+			},
+			func(string, int) {},
+			func() {},
+		)
+		if err == nil || !strings.Contains(err.Error(), "mock provider fatal diagnostic") {
+			t.Fatalf("expected stderr detail in error, got: %v", err)
+		}
+	})
+
+	t.Run("ServeStderr", func(t *testing.T) {
+		t.Setenv(envMockMode, modeCrashSrv)
+		provDir := filepath.Join(t.TempDir(), "providers")
+		if err := os.MkdirAll(provDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		stageMockProvider(t, provDir, "mock")
+		mgr := &Manager{searchDirs: func() []string { return []string{provDir} }}
+		defer mgr.Close()
+
+		err := mgr.Recognize(context.Background(), "mock", Request{},
+			func(ctx context.Context, send func([]byte) error, ready func()) error {
+				ready()
+				<-ctx.Done()
+				return nil
+			},
+			func(string, int) {},
+			func() {},
+		)
+		if err == nil || !strings.Contains(err.Error(), "serve worker exploded") {
+			t.Fatalf("expected serve stderr detail in error, got: %v", err)
+		}
+	})
+}
+
+func TestManagerDiscoverCachesByFileFingerprint(t *testing.T) {
+	probeLog := filepath.Join(t.TempDir(), "probes.log")
+	t.Setenv(envMockMode, modeOneShot)
+	t.Setenv(envProbeLog, probeLog)
+
+	provDir := filepath.Join(t.TempDir(), "providers")
+	if err := os.MkdirAll(provDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := stageMockProvider(t, provDir, "mock")
+
+	countProbes := func() int {
+		data, err := os.ReadFile(probeLog)
+		if err != nil {
+			return 0
+		}
+		return strings.Count(string(data), "probe\n")
+	}
+
+	mgr := &Manager{searchDirs: func() []string { return []string{provDir} }}
+	defer mgr.Close()
+
+	if got := mgr.Discover(); len(got) != 1 {
+		t.Fatalf("first Discover = %+v", got)
+	}
+	if got := mgr.Discover(); len(got) != 1 {
+		t.Fatalf("second Discover = %+v", got)
+	}
+	if got := mgr.Discover(); len(got) != 1 {
+		t.Fatalf("third Discover = %+v", got)
+	}
+	if n := countProbes(); n != 1 {
+		t.Fatalf("expected 1 manifest probe for unchanged executable, got %d", n)
+	}
+
+	// Updating mtime must invalidate the fingerprint and re-probe once.
+	next := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(exe, next, next); err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.Discover(); len(got) != 1 {
+		t.Fatalf("Discover after mtime change = %+v", got)
+	}
+	if n := countProbes(); n != 2 {
+		t.Fatalf("expected 2 manifest probes after mtime update, got %d", n)
 	}
 }
