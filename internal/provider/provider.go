@@ -243,7 +243,7 @@ func scanProviders(dirs []string, prev map[string]probedManifest) ([]Info, map[s
 }
 
 func probeManifest(exePath string) (Manifest, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exePath, "--manifest")
 	hideWindow(cmd)
