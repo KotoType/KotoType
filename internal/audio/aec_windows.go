@@ -121,28 +121,24 @@ func lookupAECBuf(this uintptr) *aecMediaBuffer {
 	return v.(*aecMediaBuffer)
 }
 
-func allocAECBuffer(capacity uint32) (buf *aecMediaBuffer, cleanup func(), err error) {
+func allocAECBuffer(capacity uint32) (*aecMediaBuffer, error) {
 	hdrSize := unsafe.Sizeof(aecMediaBuffer{})
 	vtableSize := unsafe.Sizeof(aecBufVtable)
 	raw := winapi.AllocMem(hdrSize + vtableSize + uintptr(capacity))
 	if raw == nil {
-		return nil, nil, errors.New("分配回声消除缓冲区失败")
+		return nil, errors.New("分配回声消除缓冲区失败")
 	}
 	vt := (*[6]uintptr)(unsafe.Add(raw, hdrSize))
 	*vt = aecBufVtable
-	buf = (*aecMediaBuffer)(raw)
+	buf := (*aecMediaBuffer)(raw)
 	*buf = aecMediaBuffer{
 		vtable:  vt,
 		refs:    1,
 		maxLen:  capacity,
 		dataPtr: unsafe.Add(raw, hdrSize+vtableSize),
 	}
-	addr := uintptr(raw)
-	aecBuffers.Store(addr, buf)
-	return buf, func() {
-		aecBuffers.Delete(addr)
-		winapi.FreeMem(addr)
-	}, nil
+	aecBuffers.Store(uintptr(raw), buf)
+	return buf, nil
 }
 
 func aecBufQI(this, riid, ppv uintptr) uintptr {
@@ -178,7 +174,13 @@ func aecBufRelease(this uintptr) uintptr {
 	if b == nil {
 		return 0
 	}
-	return uintptr(atomic.AddInt32(&b.refs, -1))
+	r := atomic.AddInt32(&b.refs, -1)
+	if r <= 0 {
+		aecBuffers.Delete(this)
+		winapi.FreeMem(this)
+		return 0
+	}
+	return uintptr(r)
 }
 
 func aecBufSetLength(this, cb uintptr) uintptr {
@@ -289,11 +291,11 @@ func recordAEC(ctx context.Context, e *winapi.Object, deviceID string, chunks ch
 	stopSilent := keepRenderActive(e)
 	defer stopSilent()
 
-	buf, freeBuf, err := allocAECBuffer(16000 * 2 / 5)
+	buf, err := allocAECBuffer(16000 * 2 / 5)
 	if err != nil {
 		return err
 	}
-	defer freeBuf()
+	defer aecBufRelease(uintptr(unsafe.Pointer(buf)))
 
 	dmo, err := winapi.Create(&clsidWMAudioAEC, &iidMediaObject)
 	if err != nil {

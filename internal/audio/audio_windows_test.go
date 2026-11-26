@@ -7,9 +7,43 @@ import (
 	"os"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/KotoType/KotoType/internal/winapi"
 )
+
+func TestAECMediaBufferRefCount(t *testing.T) {
+	buf, err := allocAECBuffer(256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := uintptr(unsafe.Pointer(buf))
+	if lookupAECBuf(addr) != buf {
+		t.Fatal("allocated AEC buffer was not registered")
+	}
+	if refs := aecBufAddRef(addr); refs != 2 {
+		t.Fatalf("AddRef = %d, want 2", refs)
+	}
+	if hr := aecBufSetLength(addr, 128); hr != 0 {
+		t.Fatalf("SetLength(128) = 0x%x, want 0", hr)
+	}
+	if hr := aecBufSetLength(addr, 512); hr == 0 {
+		t.Fatal("SetLength beyond maxLen must fail")
+	}
+	// Dropping the caller's reference must keep unmanaged memory alive while COM still holds a ref.
+	if refs := aecBufRelease(addr); refs != 1 {
+		t.Fatalf("first Release = %d, want 1", refs)
+	}
+	if lookupAECBuf(addr) != buf {
+		t.Fatal("buffer freed prematurely while refcount was 1")
+	}
+	if refs := aecBufRelease(addr); refs != 0 {
+		t.Fatalf("final Release = %d, want 0", refs)
+	}
+	if lookupAECBuf(addr) != nil {
+		t.Fatal("buffer stayed registered after refcount reached 0")
+	}
+}
 
 func TestLevel(t *testing.T) {
 	if got := Level(nil); got != 0 {
