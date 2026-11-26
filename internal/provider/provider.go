@@ -20,6 +20,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/KotoType/KotoType/internal/config"
@@ -73,6 +74,7 @@ type Event struct {
 	Stable  int    `json:"stable,omitempty"`
 	Error   string `json:"error,omitempty"`
 	Silence bool   `json:"silence,omitempty"`
+	Done    bool   `json:"done,omitempty"`
 }
 
 // SearchDirs returns the directories scanned for provider executables in
@@ -263,6 +265,292 @@ func Recognize(ctx context.Context, exePath string, req Request, record Recorder
 	}
 	if waitErr != nil {
 		return fmt.Errorf("识别模块异常退出：%w", waitErr)
+	}
+	return nil
+}
+
+// Manager caches discovered providers and keeps the active provider process
+// running in `--serve` mode so dictations start without cold-launch latency.
+type Manager struct {
+	searchDirs func() []string
+
+	mu        sync.Mutex
+	cached    []Info
+	hasCached bool
+	proc      *serveProc
+
+	sessionMu sync.Mutex // Serializes recognition sessions on the persistent pipe.
+}
+
+type serveProc struct {
+	id     string
+	path   string
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	events chan Event
+	exited chan struct{}
+}
+
+// NewManager creates a provider manager using the default SearchDirs.
+func NewManager() *Manager {
+	return &Manager{searchDirs: SearchDirs}
+}
+
+// Discover rescans installed providers and refreshes the cached list.
+func (m *Manager) Discover() []Info {
+	list := DiscoverIn(m.searchDirs())
+	m.mu.Lock()
+	m.cached = list
+	m.hasCached = true
+	m.mu.Unlock()
+	return list
+}
+
+// Resolve returns the cached provider matching id (or the first discovered one),
+// scanning disk only if the cache has not been populated yet.
+func (m *Manager) Resolve(id string) (Info, bool) {
+	m.mu.Lock()
+	list := m.cached
+	ok := m.hasCached
+	m.mu.Unlock()
+	if !ok {
+		list = m.Discover()
+	}
+	return Resolve(list, id)
+}
+
+func (p *serveProc) alive() bool {
+	if p == nil {
+		return false
+	}
+	select {
+	case <-p.exited:
+		return false
+	default:
+		return true
+	}
+}
+
+func (p *serveProc) stop() {
+	if p == nil {
+		return
+	}
+	_ = p.stdin.Close()
+	select {
+	case <-p.exited:
+	case <-time.After(time.Second):
+		_ = p.cmd.Process.Kill()
+		<-p.exited
+	}
+}
+
+func startServe(info Info) (*serveProc, error) {
+	cmd := exec.Command(info.Path, "--serve")
+	hideWindow(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("初始化识别模块输入失败：%w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("初始化识别模块输出失败：%w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("启动识别模块失败：%w", err)
+	}
+	p := &serveProc{
+		id:     info.ID,
+		path:   info.Path,
+		cmd:    cmd,
+		stdin:  stdin,
+		events: make(chan Event, 64),
+		exited: make(chan struct{}),
+	}
+	go func() {
+		defer close(p.events)
+		defer close(p.exited)
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var ev Event
+			if json.Unmarshal([]byte(line), &ev) == nil {
+				p.events <- ev
+			}
+		}
+		_ = cmd.Wait()
+	}()
+	return p, nil
+}
+
+// Ensure makes sure the provider selected by id is running in the background.
+// Switching providers stops the previous background process immediately.
+func (m *Manager) Ensure(id string) (*serveProc, error) {
+	info, ok := m.Resolve(id)
+	if !ok {
+		m.Close()
+		return nil, errors.New("未找到语音识别模块，请将 kototype-provider-*.exe 放入 providers 目录")
+	}
+	m.mu.Lock()
+	if m.proc != nil && m.proc.path == info.Path && m.proc.alive() {
+		p := m.proc
+		m.mu.Unlock()
+		return p, nil
+	}
+	old := m.proc
+	m.proc = nil
+	m.mu.Unlock()
+
+	if old != nil {
+		old.stop()
+	}
+
+	p, err := startServe(info)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	if m.proc != nil {
+		// Another Ensure raced ahead; keep the newer one.
+		existing := m.proc
+		m.mu.Unlock()
+		p.stop()
+		return existing, nil
+	}
+	m.proc = p
+	m.mu.Unlock()
+	return p, nil
+}
+
+// Close stops any background provider process.
+func (m *Manager) Close() {
+	m.mu.Lock()
+	p := m.proc
+	m.proc = nil
+	m.mu.Unlock()
+	if p != nil {
+		p.stop()
+	}
+}
+
+func (m *Manager) dropProc(p *serveProc) {
+	m.mu.Lock()
+	if m.proc == p {
+		m.proc = nil
+	}
+	m.mu.Unlock()
+	p.stop()
+}
+
+// Recognize runs one dictation session against the persistent provider process.
+func (m *Manager) Recognize(ctx context.Context, providerID string, req Request, record Recorder, onText func(text string, stable int), ready func()) error {
+	m.sessionMu.Lock()
+	defer m.sessionMu.Unlock()
+
+	p, err := m.Ensure(providerID)
+	if err != nil {
+		return err
+	}
+
+	// Drain any stale events left over from a previous timed-out session.
+	for {
+		select {
+		case _, ok := <-p.events:
+			if !ok {
+				p, err = m.Ensure(providerID)
+				if err != nil {
+					return err
+				}
+			}
+		default:
+			goto drained
+		}
+	}
+drained:
+
+	header, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	startLine := append(append([]byte("start "), header...), '\n')
+	if _, err := p.stdin.Write(startLine); err != nil {
+		// Process died while idle; restart once and retry.
+		m.dropProc(p)
+		p, err = m.Ensure(providerID)
+		if err != nil {
+			return err
+		}
+		if _, err := p.stdin.Write(startLine); err != nil {
+			m.dropProc(p)
+			return fmt.Errorf("发送识别参数失败：%w", err)
+		}
+	}
+
+	readDone := make(chan error, 1)
+	go func() {
+		var lastErr error
+		for ev := range p.events {
+			if ev.Text != "" {
+				onText(ev.Text, ev.Stable)
+			}
+			if ev.Silence {
+				lastErr = ErrSilence
+			} else if ev.Error != "" {
+				lastErr = errors.New(ev.Error)
+			}
+			if ev.Done {
+				readDone <- lastErr
+				return
+			}
+		}
+		if lastErr == nil {
+			lastErr = errors.New("识别模块意外断开")
+		}
+		readDone <- lastErr
+	}()
+
+	var writeMu sync.Mutex
+	recErr := record(ctx, func(pcm []byte) error {
+		if len(pcm) == 0 {
+			return nil
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if _, err := fmt.Fprintf(p.stdin, "pcm %d\n", len(pcm)); err != nil {
+			return err
+		}
+		_, err := p.stdin.Write(pcm)
+		return err
+	}, ready)
+
+	writeMu.Lock()
+	if ctx.Err() != nil {
+		_, _ = p.stdin.Write([]byte("cancel\n"))
+	} else {
+		_, _ = p.stdin.Write([]byte("end\n"))
+	}
+	writeMu.Unlock()
+
+	var evErr error
+	select {
+	case evErr = <-readDone:
+	case <-time.After(5 * time.Second):
+		// Unresponsive provider; recycle the process so the next session is clean.
+		m.dropProc(p)
+		evErr = <-readDone
+	}
+
+	if ctx.Err() != nil {
+		return nil
+	}
+	if evErr != nil {
+		return evErr
+	}
+	if recErr != nil && p.alive() {
+		return recErr
 	}
 	return nil
 }

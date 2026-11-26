@@ -9,7 +9,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"os"
 	"slices"
 	"sync"
@@ -39,17 +38,21 @@ func main() {
 	}
 	// A missing or unreadable file means default settings.
 	cfg, _ := config.Load()
+	pm := provider.NewManager()
+	defer pm.Close()
+	go func(id string) { _, _ = pm.Ensure(id) }(cfg.Provider)
+
 	var mu sync.Mutex // Guards cfg: the UI thread writes it, dictations read it.
 	recognize := func(ctx context.Context, c config.Config, endPause time.Duration, record provider.Recorder, onText func(string, int), ready func()) error {
-		info, ok := provider.Resolve(provider.Discover(), c.Provider)
+		info, ok := pm.Resolve(c.Provider)
 		if !ok {
-			return errors.New("未找到语音识别模块，请将 kototype-provider-*.exe 放入 providers 目录")
+			return pm.Recognize(ctx, c.Provider, provider.Request{EndPauseMs: endPause.Milliseconds()}, record, onText, ready)
 		}
 		req := provider.Request{
 			Options:    c.ProviderOptionMap(info.ID),
 			EndPauseMs: endPause.Milliseconds(),
 		}
-		return provider.Recognize(ctx, info.Path, req, record, onText, ready)
+		return pm.Recognize(ctx, info.ID, req, record, onText, ready)
 	}
 	controller := &session.Controller{
 		Acquire:   desktop.Acquire,
@@ -84,11 +87,14 @@ func main() {
 			if next.Autostart != previous.Autostart {
 				desktop.SetAutostart(next.Autostart == "on")
 			}
+			if next.Provider != previous.Provider {
+				go func(id string) { _, _ = pm.Ensure(id) }(next.Provider)
+			}
 		},
 		Toggle:    controller.Toggle,
 		Stop:      controller.Stop,
 		Devices:   audio.Devices,
-		Providers: provider.Discover,
+		Providers: pm.Discover,
 		Test: func(ctx context.Context, cfg config.Config, onText func(string), onLevel func(float64)) error {
 			if cfg.DuckVolume == "on" {
 				defer audio.Duck()()
