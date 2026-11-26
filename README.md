@@ -6,9 +6,9 @@
 
 ## 特性
 
-- **原生轻量**：零第三方 UI 框架、零 CGO，主程序单文件仅约 3.3 MB，待机自动释放渲染目标与闲置内存。
+- **原生轻量**：零第三方 UI 框架、零 CGO，主程序单文件约 3.4 MB，待机自动释放渲染目标与闲置内存；语音识别引擎以独立进程插件运行，崩溃隔离且语言无关。
 - **TSF 语音输入法服务**：内嵌无 CRT 的约 10 KB TSF TIP 服务（支持简/繁中文、英、日、韩语布局与免重启热更新），在浏览器、微信、VS Code、记事本等任意应用中精准定位光标并写入文字。
-- **可插拔识别模块**：扫描程序同目录或配置目录下的 `providers/kototype-provider-*.exe`，动态渲染模块专属配置项，支持一次性 `--recognize` 与零冷启动常驻 `--serve` 两种模式。
+- **可插拔识别模块**：按文件指纹缓存扫描程序同目录或配置目录下的 `providers/kototype-provider-*.exe`，动态渲染模块配置项（支持 `select` / `text` / `password` 与条件联动），支持一次性 `--recognize` 与零冷启动常驻 `--serve` 两种模式。
 - **便携/系统配置切换**：支持在 `%AppData%\kototype\config.json` 与程序同目录 `config.json` 之间一键迁移。
 
 ## 外部识别模块协议
@@ -41,12 +41,19 @@
       "type": "select",
       "choices": [{"value": "", "name": "通用"}],
       "when": {"key": "language", "value": ""}
+    },
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "password",
+      "placeholder": "填写密钥"
     }
   ]
 }
 ```
 
 - `"serve": true`（可选）：声明模块支持常驻 `--serve` 模式；未声明或为 `false` 时，主程序自动降级使用一次性 `--recognize` 模式。
+- `fields[].type`：支持 `"select"`（默认）、`"text"`、`"password"`，输入框类型支持可选 `"placeholder"` 占位提示；带 `"when"` 条件的输入框仅在条件满足时展开显示。
 
 ### 2. 一次性流式识别：`--recognize`
 

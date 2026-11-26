@@ -143,7 +143,7 @@ func (c *Controller) run(ctx, listening context.Context, target desktop.Target) 
 		case <-ctx.Done():
 		}
 	}()
-	if cfg.DuckVolume == "on" {
+	if cfg.DuckVolumeEnabled() {
 		defer audio.Duck()()
 	}
 	endPause, _ := time.ParseDuration(cfg.AutoStop)
@@ -156,7 +156,7 @@ func (c *Controller) run(ctx, listening context.Context, target desktop.Target) 
 		defer stopCapture()
 		stopOnRec := context.AfterFunc(recCtx, stopCapture)
 		defer stopOnRec()
-		return audio.Capture(captureCtx, cfg.Microphone, cfg.EchoCancel != "off", func(pcm []byte) error {
+		return audio.Capture(captureCtx, cfg.Microphone, cfg.EchoCancelEnabled(), func(pcm []byte) error {
 			setLevel(audio.Level(pcm))
 			return send(pcm)
 		}, ready)

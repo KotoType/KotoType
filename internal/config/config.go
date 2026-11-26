@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -44,6 +46,31 @@ type Config struct {
 	Autostart       string                       `json:"autostart,omitempty"`        // "on" launches at sign-in.
 	BarWidth        int                          `json:"bar_width,omitempty"`        // Floating bar width in 96-DPI DIPs; 0 uses default.
 	BarHeight       int                          `json:"bar_height,omitempty"`       // Floating bar height in 96-DPI DIPs; 0 uses default.
+}
+
+const DefaultHideDelayMs = 3000
+
+func (c Config) EchoCancelEnabled() bool { return c.EchoCancel != "off" }
+func (c Config) DuckVolumeEnabled() bool { return c.DuckVolume == "on" }
+func (c Config) SoundEnabled() bool      { return c.Sound != "off" }
+func (c Config) AutostartEnabled() bool  { return c.Autostart == "on" }
+func (c Config) MiniBar() bool           { return c.BarStyle == "mini" }
+
+// HideDelayMs returns the configured auto-hide delay in milliseconds, defaulting
+// to DefaultHideDelayMs when empty or invalid and clamping to 3600 seconds.
+func (c Config) HideDelayMs() uintptr {
+	s := strings.TrimSpace(c.HideDelay)
+	if s == "" {
+		return DefaultHideDelayMs
+	}
+	sec, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 {
+		return DefaultHideDelayMs
+	}
+	if sec > 3600 {
+		sec = 3600
+	}
+	return uintptr(math.Round(sec * 1000))
 }
 
 // ProviderOption returns the stored option value for a provider field.

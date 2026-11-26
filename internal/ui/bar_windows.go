@@ -3,8 +3,6 @@ package ui
 import (
 	"image"
 	"math"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -12,6 +10,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/KotoType/KotoType/internal/audio"
+	"github.com/KotoType/KotoType/internal/config"
 	"github.com/KotoType/KotoType/internal/desktop"
 	"github.com/KotoType/KotoType/internal/session"
 )
@@ -26,9 +25,8 @@ const (
 	barMinH, barMaxH         = 48, 360
 	barResizeGrip            = 6 // Edge hit margin in DIPs.
 	hideTimer                = 1
-	defaultHideDelayMs       = 3000
 	pulseTimer               = 2
-	pulseInterval            = 33 // ~30 fps smooth breathing animation while listening.
+	pulseInterval            = 50 // 20 fps breathing animation to keep software D2D CPU usage low.
 )
 
 const (
@@ -67,6 +65,9 @@ var (
 	barUserMoved       bool    // The user manually dragged the bar during this dictation.
 	barOwner           uintptr // Window the bar is about; 0 when shown from the tray.
 	barCanvas          *canvas
+	barTailSrc         string
+	barTailW, barTailH float32
+	barTailFitted      string
 )
 
 func px(v int) int32 { return int32(v * barDPI / 96) }
@@ -81,7 +82,7 @@ func clampBarSize(w, h int) (int, int) {
 	return max(barMinW, min(w, barMaxW)), max(barMinH, min(h, barMaxH))
 }
 
-func barMini() bool { return cfg.BarStyle == "mini" }
+func barMini() bool { return cfg.MiniBar() }
 
 func barSize() (int, int) {
 	if barMini() {
@@ -306,26 +307,11 @@ func showBarIdle() {
 	invalidateRect.Call(barWnd, 0, 0)
 }
 
-func barHideDelayMs() uintptr {
-	s := strings.TrimSpace(cfg.HideDelay)
-	if s == "" {
-		return defaultHideDelayMs
-	}
-	sec, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 {
-		return defaultHideDelayMs
-	}
-	if sec > 3600 {
-		sec = 3600
-	}
-	return uintptr(math.Round(sec * 1000))
-}
-
 func applyState(s session.State) {
 	was := barState.Phase
 	prevText, prevMsg, prevAnchor := barText, barState.Message, barState.Anchor
 	if was == session.Idle && s.Phase != session.Idle {
-		if cfg.Sound != "off" {
+		if cfg.SoundEnabled() {
 			play(startSound)
 		}
 		barText = ""
@@ -337,7 +323,7 @@ func applyState(s session.State) {
 		// Caret wrapped onto a new line: follow it vertically so the bar never covers typed text.
 		placeBar(s)
 	}
-	if was != session.Idle && s.Phase == session.Idle && cfg.Sound != "off" {
+	if was != session.Idle && s.Phase == session.Idle && cfg.SoundEnabled() {
 		play(stopSound)
 	}
 	if s.Text != "" {
@@ -359,14 +345,14 @@ func applyState(s session.State) {
 		barSmoothLevel = 0
 	}
 	if s.Phase == session.Idle {
-		delay := barHideDelayMs()
+		delay := cfg.HideDelayMs()
 		// When delay is 0 and an active dictation just finished, hide immediately.
 		if delay == 0 && was != session.Idle {
 			hideBar()
 			return
 		}
 		if delay == 0 {
-			delay = defaultHideDelayMs // Keep standalone error notices readable.
+			delay = config.DefaultHideDelayMs // Keep standalone error notices readable.
 		}
 		// Also surfaces "focus is not a text field" when nothing started.
 		if !visible(barWnd) {
@@ -516,7 +502,7 @@ func paintBar() {
 		c.circle(float32(mc.X), float32(mc.Y), 17+breath*2.5+lvl*5.5, th.accent.alpha(0.10+breath*0.12+lvl*0.24))
 		mic, glyph = th.accent.alpha(0.84+min(float32(0.16), breath*0.08+lvl*0.12)), th.onAccent
 		status = "聆听中 · " + hotkey + " 完成，其他键停止"
-		if cfg.EchoCancel != "off" && audio.AECFallback() {
+		if cfg.EchoCancelEnabled() && audio.AECFallback() {
 			status += "（回声消除已回退）"
 		}
 	case session.Finishing:
@@ -578,7 +564,11 @@ func paintBar() {
 		text, color = "请开始说话…", th.disabled
 	}
 	box, f := rectF{52, 21, textR, float32(barCurH - 5)}, textFont{size: 13.5, wrap: true, clipped: true}
-	c.text(tailFitting(text, box, f), box, f, color)
+	if text != barTailSrc || box.width() != barTailW || box.height() != barTailH {
+		barTailSrc, barTailW, barTailH = text, box.width(), box.height()
+		barTailFitted = tailFitting(text, box, f)
+	}
+	c.text(barTailFitted, box, f, color)
 	c.end()
 }
 
@@ -755,7 +745,7 @@ func barProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			if barState.Phase == session.Idle && barHover == hitNone && barResizeEdge == 0 {
 				hideBar()
 			} else if barState.Phase == session.Idle {
-				delay := barHideDelayMs()
+				delay := cfg.HideDelayMs()
 				if delay == 0 {
 					delay = 500
 				}

@@ -145,9 +145,14 @@ func themeChanged() {
 	aboutMica = styleFrame(aboutWnd, true)
 	styleFrame(barWnd, false)
 	styleFrame(popupWnd, false)
-	for _, hwnd := range []uintptr{settings.hwnd, aboutWnd, barWnd, popupWnd, settings.testEditWnd, settings.hideEditWnd} {
+	for _, hwnd := range []uintptr{settings.hwnd, aboutWnd, barWnd, popupWnd, settings.testEditWnd} {
 		if hwnd != 0 {
 			invalidateRect.Call(hwnd, 0, 1)
+		}
+	}
+	for i := range settings.rows {
+		if settings.rows[i].editWnd != 0 {
+			invalidateRect.Call(settings.rows[i].editWnd, 0, 1)
 		}
 	}
 }

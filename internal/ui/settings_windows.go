@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,8 +31,8 @@ const (
 	settingsStyle = wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren
 	settingsW     = 780 // Client width in 96-DPI DIPs.
 
-	idTestEdit = 200
-	idHideEdit = 201
+	idTestEdit      = 200
+	idFieldEditBase = 300
 
 	ctrlNone         = -1
 	ctrlTipInstall   = 100
@@ -43,11 +44,13 @@ const (
 )
 
 type settingsRow struct {
-	shown    []config.Choice
-	selected int
-	box      rectF // Control hit rectangle in DIPs.
-	rowRect  rectF // Full row inside its card.
-	enabled  bool
+	shown       []config.Choice
+	selected    int
+	box         rectF // Control hit rectangle in DIPs.
+	rowRect     rectF // Full row inside its card.
+	enabled     bool
+	editWnd     uintptr
+	editFocused bool
 }
 
 type cardGroup struct {
@@ -110,19 +113,15 @@ type settingsState struct {
 	testEditBrush   uintptr
 	testEditFocused bool
 
-	hideEditWnd     uintptr
-	hideEditFocused bool
-	hideEditSyncing bool
-	hideFieldIdx    int
+	editSyncing bool
 }
 
 var (
 	settings = settingsState{
-		hover:        ctrlNone,
-		pressed:      ctrlNone,
-		recording:    -1,
-		testStatus:   testHint,
-		hideFieldIdx: -1,
+		hover:      ctrlNone,
+		pressed:    ctrlNone,
+		recording:  -1,
+		testStatus: testHint,
 	}
 
 	// Written by background goroutines, read on the UI thread after a post.
@@ -172,47 +171,97 @@ func layoutTestEdit() {
 	inner := settings.testBoxRect.inset(8)
 	scale := func(v float32) uintptr { return uintptr(int32(math.Round(float64(v) * float64(settings.dpi) / 96))) }
 	moveWindow.Call(settings.testEditWnd, scale(inner.L), scale(inner.T), scale(inner.width()), scale(inner.height()), 1)
-	if settings.hideEditWnd != 0 && settings.hideFieldIdx >= 0 && settings.hideFieldIdx < len(settings.rows) {
-		sendMessage.Call(settings.hideEditWnd, wmSetFont, settings.testEditFont, 1)
-		b := settings.rows[settings.hideFieldIdx].box
+	const lineH = 18
+	for i := range settings.rows {
+		wnd := settings.rows[i].editWnd
+		if wnd == 0 {
+			continue
+		}
+		sendMessage.Call(wnd, wmSetFont, settings.testEditFont, 1)
+		b := settings.rows[i].box
 		// Vertically centre the single-line EDIT inside the 30-DIP rounded box.
-		const lineH = 18
 		top := b.T + (b.height()-lineH)/2
-		moveWindow.Call(settings.hideEditWnd, scale(b.L+6), scale(top), scale(b.width()-12), scale(lineH), 1)
+		moveWindow.Call(wnd, scale(b.L+6), scale(top), scale(b.width()-12), scale(lineH), 1)
 	}
 }
 
-func syncHideEditText() {
-	if settings.hideEditWnd == 0 || settings.hideFieldIdx < 0 || settings.hideFieldIdx >= len(settings.form) {
+func syncFieldEditText(i int, force bool) {
+	if i < 0 || i >= len(settings.rows) || settings.rows[i].editWnd == 0 {
 		return
 	}
-	v := strings.TrimSpace(settings.form[settings.hideFieldIdx].get(&cfg))
-	if v == "" {
-		v = settings.form[settings.hideFieldIdx].fallback
+	if !force && settings.rows[i].editFocused {
+		return
 	}
-	settings.hideEditSyncing = true
-	setWindowText.Call(settings.hideEditWnd, uintptr(unsafe.Pointer(str(v))))
-	settings.hideEditSyncing = false
+	f := settings.form[i]
+	v := strings.TrimSpace(f.get(&cfg))
+	if v == "" && f.fallback != "" {
+		v = f.fallback
+	}
+	settings.editSyncing = true
+	setWindowText.Call(settings.rows[i].editWnd, uintptr(unsafe.Pointer(str(v))))
+	settings.editSyncing = false
 }
 
 func syncFormSelections() {
 	for i, f := range settings.form {
 		if f.kind == fieldSelect {
 			fill(i, settings.rows[i].shown)
+		} else if f.kind.isEdit() {
+			syncFieldEditText(i, false)
 		}
 	}
-	syncHideEditText()
+}
+
+func createFieldEdit(rowIdx int, f field) uintptr {
+	style := uintptr(wsChild | wsVisible | 0x80) // ES_AUTOHSCROLL
+	switch f.kind {
+	case fieldNumber:
+		style |= 0x1 // ES_CENTER
+	case fieldPassword:
+		style |= 0x20 // ES_PASSWORD
+	}
+	wnd, _, _ := createWindow.Call(wsExLayered, uintptr(unsafe.Pointer(str("EDIT"))), 0, style,
+		0, 0, 0, 0, settings.hwnd, uintptr(idFieldEditBase+rowIdx), instance, 0)
+	if wnd != 0 {
+		setLayeredAttr.Call(wnd, 0, 255, 2) // LWA_ALPHA = 255 (fully opaque over Mica)
+		if f.placeholder != "" {
+			sendMessage.Call(wnd, 0x1501, 1, uintptr(unsafe.Pointer(str(f.placeholder)))) // EM_SETCUEBANNER
+		}
+	}
+	return wnd
+}
+
+func destroyFieldEdits() {
+	for i := range settings.rows {
+		if settings.rows[i].editWnd != 0 {
+			destroyWindow.Call(settings.rows[i].editWnd)
+			settings.rows[i].editWnd = 0
+		}
+	}
+}
+
+func isFieldEditWnd(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	for i := range settings.rows {
+		if settings.rows[i].editWnd == hwnd {
+			return true
+		}
+	}
+	return false
 }
 
 func buildFormRows() {
+	destroyFieldEdits()
 	settings.form = settingsFields(opts.Devices, settings.providers, &cfg)
 	settings.rows = make([]settingsRow, len(settings.form))
-	settings.hideFieldIdx = -1
 	for i, f := range settings.form {
-		switch f.kind {
-		case fieldNumber:
-			settings.hideFieldIdx = i
-		case fieldSelect:
+		switch {
+		case f.kind.isEdit():
+			settings.rows[i].editWnd = createFieldEdit(i, f)
+			syncFieldEditText(i, true)
+		case f.kind == fieldSelect:
 			choices := f.choices
 			if f.load != nil && f.key != "" {
 				shared.Lock()
@@ -225,7 +274,6 @@ func buildFormRows() {
 		}
 	}
 	refreshEnabled()
-	syncHideEditText()
 }
 
 func rebuildSettingsForm() {
@@ -236,18 +284,17 @@ func rebuildSettingsForm() {
 	layoutTestEdit()
 	sizeSettingsWindow()
 	invalidateRect.Call(settings.hwnd, 0, 0)
+	if visible(settings.hwnd) {
+		for i := range settings.rows {
+			if settings.rows[i].editWnd != 0 {
+				redrawWindow.Call(settings.rows[i].editWnd, 0, 0, 0x1|0x4|0x100)
+			}
+		}
+	}
 }
 
 func providersEqual(a, b []provider.Info) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].ID != b[i].ID || a[i].Path != b[i].Path || a[i].Serve != b[i].Serve || len(a[i].Fields) != len(b[i].Fields) {
-			return false
-		}
-	}
-	return true
+	return reflect.DeepEqual(a, b)
 }
 
 func reloadProvidersAsync() {
@@ -292,9 +339,6 @@ func createSettings() {
 	settings.testEditWnd, _, _ = createWindow.Call(wsExLayered, uintptr(unsafe.Pointer(str("EDIT"))), 0, wsChild|wsVisible|wsVScroll|0x4|0x40|0x1000, // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
 		0, 0, 0, 0, settings.hwnd, idTestEdit, instance, 0)
 	setLayeredAttr.Call(settings.testEditWnd, 0, 255, 2) // LWA_ALPHA = 255 (fully opaque)
-	settings.hideEditWnd, _, _ = createWindow.Call(wsExLayered, uintptr(unsafe.Pointer(str("EDIT"))), 0, wsChild|wsVisible|0x1|0x80, // ES_CENTER | ES_AUTOHSCROLL
-		0, 0, 0, 0, settings.hwnd, idHideEdit, instance, 0)
-	setLayeredAttr.Call(settings.hideEditWnd, 0, 255, 2)
 	updateTestEditTheme()
 	buildFormRows()
 	refreshTip()
@@ -345,8 +389,10 @@ func showSettings() {
 		// Paint both client and non-client (scrollbar) areas synchronously to avoid a black first frame.
 		redrawWindow.Call(settings.testEditWnd, 0, 0, 0x1|0x4|0x100|0x400) // RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_FRAME
 	}
-	if settings.hideEditWnd != 0 {
-		redrawWindow.Call(settings.hideEditWnd, 0, 0, 0x1|0x4|0x100)
+	for i := range settings.rows {
+		if settings.rows[i].editWnd != 0 {
+			redrawWindow.Call(settings.rows[i].editWnd, 0, 0, 0x1|0x4|0x100)
+		}
 	}
 }
 
@@ -551,7 +597,7 @@ func startTest() {
 			post(func() { shared.text = text })
 		}, func(level float64) {
 			status := "正在聆听，请说话…"
-			if snapCfg.EchoCancel != "off" && audio.AECFallback() {
+			if snapCfg.EchoCancelEnabled() && audio.AECFallback() {
 				status = "正在聆听，请说话…（回声消除不可用，已回退普通采集）"
 			}
 			post(func() { shared.level, shared.status = level, status })
@@ -745,34 +791,39 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			}
 			return 0
 		}
-		if id == idHideEdit && settings.hideFieldIdx >= 0 && settings.hideFieldIdx < len(settings.form) {
+		if rowIdx := id - idFieldEditBase; rowIdx >= 0 && rowIdx < len(settings.form) && settings.form[rowIdx].kind.isEdit() {
 			switch code {
 			case 0x0100: // EN_SETFOCUS
-				settings.hideEditFocused = true
+				settings.rows[rowIdx].editFocused = true
 				invalidateRect.Call(hwnd, 0, 0)
 			case 0x0200: // EN_KILLFOCUS
-				settings.hideEditFocused = false
-				syncHideEditText()
+				settings.rows[rowIdx].editFocused = false
+				syncFieldEditText(rowIdx, true)
 				invalidateRect.Call(hwnd, 0, 0)
 			case 0x0300: // EN_CHANGE
-				if settings.hideEditSyncing {
+				if settings.editSyncing {
 					return 0
 				}
-				var buf [32]uint16
-				n, _, _ := getWindowText.Call(settings.hideEditWnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+				var buf [512]uint16
+				n, _, _ := getWindowText.Call(settings.rows[rowIdx].editWnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 				raw := strings.TrimSpace(windows.UTF16ToString(buf[:n]))
-				if raw == "" {
-					settings.form[settings.hideFieldIdx].set(&cfg, "")
-					changed()
-				} else if sec, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(sec) && !math.IsInf(sec, 0) && sec >= 0 && sec <= 3600 {
-					settings.form[settings.hideFieldIdx].set(&cfg, raw)
+				if settings.form[rowIdx].kind == fieldNumber {
+					if raw == "" {
+						settings.form[rowIdx].set(&cfg, "")
+						changed()
+					} else if sec, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(sec) && !math.IsInf(sec, 0) && sec >= 0 && sec <= 3600 {
+						settings.form[rowIdx].set(&cfg, raw)
+						changed()
+					}
+				} else {
+					settings.form[rowIdx].set(&cfg, raw)
 					changed()
 				}
 			}
 			return 0
 		}
 	case wmCtlColorEdit:
-		if lParam == settings.testEditWnd || lParam == settings.hideEditWnd {
+		if lParam == settings.testEditWnd || isFieldEditWnd(lParam) {
 			_, bgRef, fgRef := testEditColors()
 			setTextColor.Call(wParam, fgRef)
 			setBkColor.Call(wParam, bgRef)

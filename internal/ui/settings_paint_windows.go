@@ -96,7 +96,7 @@ func computeSettingsLayout() {
 func settingsHit(xPx, yPx int32) int {
 	x, y := settings.canvas.pixels(xPx), settings.canvas.pixels(yPx)
 	for i := range settings.rows {
-		if settings.form[i].kind != fieldNumber && settings.rows[i].enabled && settings.rows[i].box.contains(x, y) {
+		if !settings.form[i].kind.isEdit() && settings.rows[i].enabled && settings.rows[i].box.contains(x, y) {
 			return i
 		}
 	}
@@ -216,15 +216,17 @@ func paintSettings() {
 			hovered := settings.hover == i
 			pressed := settings.pressed == i
 			switch f.kind {
-			case fieldNumber:
+			case fieldNumber, fieldText, fieldPassword:
 				editBg, _, _ := testEditColors()
 				c.fill(r.box, 4, editBg)
-				if settings.hideEditFocused {
+				if r.editFocused {
 					c.stroke(r.box.inset(0.75), 3.5, 1.5, th.accent)
 				} else {
 					c.stroke(r.box.inset(0.5), 3.5, 1, th.controlBorder)
 				}
-				c.text(f.unit, rectF{r.box.R + 10, r.rowRect.T, g.rect.R - 14, r.rowRect.B}, textFont{size: 12.5, middle: true}, th.subtle)
+				if f.unit != "" {
+					c.text(f.unit, rectF{r.box.R + 10, r.rowRect.T, g.rect.R - 14, r.rowRect.B}, textFont{size: 12.5, middle: true}, th.subtle)
+				}
 			case fieldToggle:
 				drawToggle(c, r.box, f.get(&cfg) == f.onValue, hovered, pressed)
 			case fieldHotkey:

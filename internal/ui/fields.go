@@ -15,22 +15,30 @@ const (
 	fieldSelect fieldKind = iota
 	fieldToggle
 	fieldNumber
+	fieldText
+	fieldPassword
 	fieldHotkey
 )
 
+func (k fieldKind) isEdit() bool {
+	return k == fieldNumber || k == fieldText || k == fieldPassword
+}
+
 // field is one row of the settings form: a label and a drop-down list, toggle
-// switch, numeric input or hotkey button. Dynamic provider fields live under "识别".
+// switch, text/password/numeric input or hotkey button. Dynamic provider fields
+// live under "识别".
 type field struct {
-	key      string    // Stable identifier for async choice reloads.
-	section  string    // Heading shown above this row.
-	kind     fieldKind // Explicit control kind (select, toggle, number, hotkey).
-	rebuilds bool      // Changing this field rebuilds the dynamic form rows.
-	label    string
-	unit     string // Trailing hint for number fields.
-	fallback string // Default display value for number fields when stored empty.
-	onValue  string // Value persisted when a fieldToggle is on.
-	offValue string // Value persisted when a fieldToggle is off.
-	choices  []config.Choice
+	key         string    // Stable identifier for async choice reloads.
+	section     string    // Heading shown above this row.
+	kind        fieldKind // Explicit control kind (select, toggle, number, text, password, hotkey).
+	rebuilds    bool      // Changing this field rebuilds the dynamic form rows.
+	label       string
+	unit        string // Trailing hint for number fields.
+	fallback    string // Default display value for number fields when stored empty.
+	placeholder string // Cue banner hint for text/password fields.
+	onValue     string // Value persisted when a fieldToggle is on.
+	offValue    string // Value persisted when a fieldToggle is off.
+	choices     []config.Choice
 	// load fetches choices that are slow to get or change at runtime; it runs
 	// off the UI thread and its result replaces choices.
 	load    func() ([]config.Choice, error)
@@ -90,19 +98,43 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 			set: func(c *config.Config, v string) { c.Provider = v },
 		})
 		pid := active.ID
+		depKeys := map[string]bool{}
+		for _, pf := range active.Fields {
+			if pf.When != nil && (pf.Type == "text" || pf.Type == "password") {
+				depKeys[pf.When.Key] = true
+			}
+		}
 		for _, pf := range active.Fields {
 			pf := pf
+			kind := fieldSelect
+			switch pf.Type {
+			case "text":
+				kind = fieldText
+			case "password":
+				kind = fieldPassword
+			}
 			var en func(*config.Config) bool
 			if pf.When != nil {
 				cond := *pf.When
-				en = func(c *config.Config) bool { return c.ProviderOption(pid, cond.Key) == cond.Value }
+				if kind.isEdit() {
+					// Collapse conditional text/password rows when inactive so the
+					// settings window stays compact on smaller displays.
+					if cfg.ProviderOption(pid, cond.Key) != cond.Value {
+						continue
+					}
+				} else {
+					en = func(c *config.Config) bool { return c.ProviderOption(pid, cond.Key) == cond.Value }
+				}
 			}
 			fields = append(fields, field{
-				label:   pf.Label,
-				choices: pf.Choices,
-				get:     func(c *config.Config) string { return c.ProviderOption(pid, pf.Key) },
-				set:     func(c *config.Config, v string) { c.SetProviderOption(pid, pf.Key, v) },
-				enabled: en,
+				kind:        kind,
+				rebuilds:    depKeys[pf.Key],
+				label:       pf.Label,
+				placeholder: pf.Placeholder,
+				choices:     pf.Choices,
+				get:         func(c *config.Config) string { return c.ProviderOption(pid, pf.Key) },
+				set:         func(c *config.Config, v string) { c.SetProviderOption(pid, pf.Key, v) },
+				enabled:     en,
 			})
 		}
 	}

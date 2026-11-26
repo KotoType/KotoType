@@ -79,3 +79,33 @@ func TestMoveLocation(t *testing.T) {
 		t.Fatalf("reloaded = %+v (%q), want %+v (%q)", loaded, CurrentLocation(), cfg, LocationAppData)
 	}
 }
+
+func TestConfigSemanticHelpers(t *testing.T) {
+	var zero Config
+	if !zero.EchoCancelEnabled() || zero.DuckVolumeEnabled() || !zero.SoundEnabled() || zero.AutostartEnabled() || zero.MiniBar() {
+		t.Fatalf("unexpected zero defaults: %+v", zero)
+	}
+	if got := zero.HideDelayMs(); got != DefaultHideDelayMs {
+		t.Fatalf("zero HideDelayMs = %d, want %d", got, DefaultHideDelayMs)
+	}
+	custom := Config{
+		EchoCancel: "off",
+		DuckVolume: "on",
+		Sound:      "off",
+		Autostart:  "on",
+		BarStyle:   "mini",
+		HideDelay:  "0",
+	}
+	if custom.EchoCancelEnabled() || !custom.DuckVolumeEnabled() || custom.SoundEnabled() || !custom.AutostartEnabled() || !custom.MiniBar() {
+		t.Fatalf("unexpected toggled flags: %+v", custom)
+	}
+	if got := custom.HideDelayMs(); got != 0 {
+		t.Fatalf("HideDelayMs(0) = %d, want 0", got)
+	}
+	if got := (Config{HideDelay: "99999"}).HideDelayMs(); got != 3600_000 {
+		t.Fatalf("clamped HideDelayMs = %d, want 3600000", got)
+	}
+	if got := (Config{HideDelay: "-1"}).HideDelayMs(); got != DefaultHideDelayMs {
+		t.Fatalf("negative HideDelayMs = %d, want %d", got, DefaultHideDelayMs)
+	}
+}

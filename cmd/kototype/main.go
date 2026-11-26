@@ -72,7 +72,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer desktop.Close()
-	if cfg.Autostart == "on" {
+	if cfg.AutostartEnabled() {
 		desktop.SetAutostart(true) // The executable may have moved since it was registered.
 	}
 	err := ui.Run(ui.Options{
@@ -87,8 +87,8 @@ func main() {
 			if next.Hotkey != previous.Hotkey {
 				desktop.SetHotkey(next.Hotkey)
 			}
-			if next.Autostart != previous.Autostart {
-				desktop.SetAutostart(next.Autostart == "on")
+			if next.AutostartEnabled() != previous.AutostartEnabled() {
+				desktop.SetAutostart(next.AutostartEnabled())
 			}
 			if next.Provider != previous.Provider {
 				go func(id string) { _, _ = pm.Ensure(id) }(next.Provider)
@@ -99,11 +99,11 @@ func main() {
 		Devices:   audio.Devices,
 		Providers: pm.Discover,
 		Test: func(ctx context.Context, cfg config.Config, onText func(string), onLevel func(float64)) error {
-			if cfg.DuckVolume == "on" {
+			if cfg.DuckVolumeEnabled() {
 				defer audio.Duck()()
 			}
 			return recognize(ctx, cfg, 0, func(ctx context.Context, send func([]byte) error, ready func()) error {
-				return audio.Capture(ctx, cfg.Microphone, cfg.EchoCancel != "off", func(pcm []byte) error {
+				return audio.Capture(ctx, cfg.Microphone, cfg.EchoCancelEnabled(), func(pcm []byte) error {
 					onLevel(audio.Level(pcm))
 					return send(pcm)
 				}, ready)

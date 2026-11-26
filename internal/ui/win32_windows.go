@@ -535,6 +535,7 @@ func mainProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		stopTest()
 		opts.Stop()
 		barCanvas.release()
+		destroyFieldEdits()
 		settings.canvas.release()
 		releaseAboutSurface()
 		popupCanvas.release()
