@@ -1,4 +1,4 @@
-module github.com/xlch88/XVoice/tools
+module github.com/KotoType/KotoType/tools
 
 go 1.24
 

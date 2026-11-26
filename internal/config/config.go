@@ -215,7 +215,7 @@ func Move(target string, c Config, overwrite bool) error {
 		return err
 	}
 	if cur == LocationAppData {
-		_ = os.Remove(filepath.Dir(src)) // Remove now-empty %AppData%\xvoice if possible.
+		_ = os.Remove(filepath.Dir(src)) // Remove now-empty %AppData%\kototype if possible.
 	}
 	location = target
 	return nil
