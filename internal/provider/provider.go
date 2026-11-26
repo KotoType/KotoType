@@ -1,10 +1,16 @@
+//go:build windows
+
 // Package provider discovers and runs external ASR provider executables.
 //
 // Protocol:
 //   - `<plugin> --manifest` prints a JSON Manifest to stdout and exits 0.
+//     Setting `"serve": true` declares support for persistent `--serve` mode.
 //   - `<plugin> --recognize` reads one JSON Request line from stdin, followed by
 //     raw 16 kHz mono 16-bit LE PCM bytes until EOF, and writes newline-delimited
 //     JSON Event lines to stdout.
+//   - `<plugin> --serve` keeps a single process alive across sessions using
+//     framed stdin commands (`start <json>\n`, `pcm <len>\n<bytes>`, `end\n`,
+//     `cancel\n`) and emits JSON Event lines ending each session with `done:true`.
 package provider
 
 import (
@@ -21,13 +27,24 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/KotoType/KotoType/internal/config"
 )
 
+// hideWindow prevents console flashes when launching provider subprocesses.
+func hideWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000} // CREATE_NO_WINDOW
+}
+
 // ErrSilence ends dictation when the provider reports prolonged silence.
 var ErrSilence = errors.New("长时间没有说话，已自动停止")
+
+// errProviderEnded stops recording immediately when the persistent provider
+// finishes a session on its own (e.g. EndPause or ErrSilence).
+var errProviderEnded = errors.New("provider ended session")
 
 // Recorder streams 16 kHz mono 16-bit PCM to send until ctx ends, calling ready
 // once the microphone is open.
@@ -53,6 +70,7 @@ type Manifest struct {
 	ID      string  `json:"id"`
 	Name    string  `json:"name"`
 	Version string  `json:"version,omitempty"`
+	Serve   bool    `json:"serve,omitempty"`
 	Fields  []Field `json:"fields,omitempty"`
 }
 
@@ -283,12 +301,14 @@ type Manager struct {
 }
 
 type serveProc struct {
-	id     string
-	path   string
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	events chan Event
-	exited chan struct{}
+	id        string
+	path      string
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	events    chan Event
+	exited    chan struct{}
+	closing   chan struct{}
+	closeOnce sync.Once
 }
 
 // NewManager creates a provider manager using the default SearchDirs.
@@ -335,6 +355,7 @@ func (p *serveProc) stop() {
 	if p == nil {
 		return
 	}
+	p.closeOnce.Do(func() { close(p.closing) })
 	_ = p.stdin.Close()
 	select {
 	case <-p.exited:
@@ -359,12 +380,13 @@ func startServe(info Info) (*serveProc, error) {
 		return nil, fmt.Errorf("启动识别模块失败：%w", err)
 	}
 	p := &serveProc{
-		id:     info.ID,
-		path:   info.Path,
-		cmd:    cmd,
-		stdin:  stdin,
-		events: make(chan Event, 64),
-		exited: make(chan struct{}),
+		id:      info.ID,
+		path:    info.Path,
+		cmd:     cmd,
+		stdin:   stdin,
+		events:  make(chan Event, 64),
+		exited:  make(chan struct{}),
+		closing: make(chan struct{}),
 	}
 	go func() {
 		defer close(p.events)
@@ -378,7 +400,12 @@ func startServe(info Info) (*serveProc, error) {
 			}
 			var ev Event
 			if json.Unmarshal([]byte(line), &ev) == nil {
-				p.events <- ev
+				select {
+				case p.events <- ev:
+				case <-p.closing:
+					_ = cmd.Wait()
+					return
+				}
 			}
 		}
 		_ = cmd.Wait()
@@ -386,13 +413,18 @@ func startServe(info Info) (*serveProc, error) {
 	return p, nil
 }
 
-// Ensure makes sure the provider selected by id is running in the background.
-// Switching providers stops the previous background process immediately.
+// Ensure makes sure the provider selected by id is running in the background
+// when it advertises `--serve` support. Switching providers stops any previous
+// background process immediately.
 func (m *Manager) Ensure(id string) (*serveProc, error) {
 	info, ok := m.Resolve(id)
 	if !ok {
 		m.Close()
 		return nil, errors.New("未找到语音识别模块，请将 kototype-provider-*.exe 放入 providers 目录")
+	}
+	if !info.Serve {
+		m.Close()
+		return nil, nil
 	}
 	m.mu.Lock()
 	if m.proc != nil && m.proc.path == info.Path && m.proc.alive() {
@@ -445,31 +477,47 @@ func (m *Manager) dropProc(p *serveProc) {
 	p.stop()
 }
 
-// Recognize runs one dictation session against the persistent provider process.
+// Recognize runs one dictation session using `--serve` if supported by the
+// provider, or transparently falls back to one-shot `--recognize` mode.
 func (m *Manager) Recognize(ctx context.Context, providerID string, req Request, record Recorder, onText func(text string, stable int), ready func()) error {
+	info, ok := m.Resolve(providerID)
+	if !ok {
+		m.Close()
+		return errors.New("未找到语音识别模块，请将 kototype-provider-*.exe 放入 providers 目录")
+	}
+	if !info.Serve {
+		return Recognize(ctx, info.Path, req, record, onText, ready)
+	}
+
 	m.sessionMu.Lock()
 	defer m.sessionMu.Unlock()
 
-	p, err := m.Ensure(providerID)
+	p, err := m.Ensure(info.ID)
 	if err != nil {
 		return err
 	}
 
 	// Drain any stale events left over from a previous timed-out session.
+	restarted := false
+drain:
 	for {
 		select {
 		case _, ok := <-p.events:
 			if !ok {
-				p, err = m.Ensure(providerID)
+				if restarted {
+					return errors.New("识别模块启动后意外退出")
+				}
+				restarted = true
+				m.dropProc(p)
+				p, err = m.Ensure(info.ID)
 				if err != nil {
 					return err
 				}
 			}
 		default:
-			goto drained
+			break drain
 		}
 	}
-drained:
 
 	header, err := json.Marshal(req)
 	if err != nil {
@@ -479,7 +527,7 @@ drained:
 	if _, err := p.stdin.Write(startLine); err != nil {
 		// Process died while idle; restart once and retry.
 		m.dropProc(p)
-		p, err = m.Ensure(providerID)
+		p, err = m.Ensure(info.ID)
 		if err != nil {
 			return err
 		}
@@ -488,6 +536,10 @@ drained:
 			return fmt.Errorf("发送识别参数失败：%w", err)
 		}
 	}
+
+	recCtx, recCancel := context.WithCancel(ctx)
+	defer recCancel()
+	var providerDone atomic.Bool
 
 	readDone := make(chan error, 1)
 	go func() {
@@ -502,10 +554,14 @@ drained:
 				lastErr = errors.New(ev.Error)
 			}
 			if ev.Done {
+				providerDone.Store(true)
+				recCancel()
 				readDone <- lastErr
 				return
 			}
 		}
+		providerDone.Store(true)
+		recCancel()
 		if lastErr == nil {
 			lastErr = errors.New("识别模块意外断开")
 		}
@@ -513,12 +569,18 @@ drained:
 	}()
 
 	var writeMu sync.Mutex
-	recErr := record(ctx, func(pcm []byte) error {
+	recErr := record(recCtx, func(pcm []byte) error {
+		if providerDone.Load() {
+			return errProviderEnded
+		}
 		if len(pcm) == 0 {
 			return nil
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
+		if providerDone.Load() {
+			return errProviderEnded
+		}
 		if _, err := fmt.Fprintf(p.stdin, "pcm %d\n", len(pcm)); err != nil {
 			return err
 		}
@@ -526,13 +588,15 @@ drained:
 		return err
 	}, ready)
 
-	writeMu.Lock()
-	if ctx.Err() != nil {
-		_, _ = p.stdin.Write([]byte("cancel\n"))
-	} else {
-		_, _ = p.stdin.Write([]byte("end\n"))
+	if !providerDone.Load() {
+		writeMu.Lock()
+		if ctx.Err() != nil {
+			_, _ = p.stdin.Write([]byte("cancel\n"))
+		} else {
+			_, _ = p.stdin.Write([]byte("end\n"))
+		}
+		writeMu.Unlock()
 	}
-	writeMu.Unlock()
 
 	var evErr error
 	select {
@@ -549,7 +613,7 @@ drained:
 	if evErr != nil {
 		return evErr
 	}
-	if recErr != nil && p.alive() {
+	if recErr != nil && !errors.Is(recErr, errProviderEnded) && p.alive() {
 		return recErr
 	}
 	return nil
