@@ -38,23 +38,25 @@ var ErrExists = errors.New("目标位置已存在配置文件")
 // Config stores the chosen Value of each setting; the package that implements
 // a setting also lists its choices.
 type Config struct {
-	Microphone      string                       `json:"microphone,omitempty"`       // Device ID; empty is the system default.
-	EchoCancel      string                       `json:"echo_cancel,omitempty"`      // "" enables Windows AEC, "off" disables it.
-	DuckVolume      string                       `json:"duck_volume,omitempty"`      // "on" lowers system volume while dictating.
-	Provider        string                       `json:"provider,omitempty"`         // Active ASR provider ID; empty picks first available.
-	ProviderOptions map[string]map[string]string `json:"provider_options,omitempty"` // Per-provider option values.
-	Typing          string                       `json:"typing,omitempty"`           // session.Typings
-	Punctuation     string                       `json:"punctuation,omitempty"`      // session.Punctuations
-	AutoStop        string                       `json:"auto_stop,omitempty"`        // session.AutoStops
-	HideDelay       string                       `json:"hide_delay,omitempty"`       // Seconds before hiding the bar after dictation; "" defaults to 3, "0" hides immediately.
-	BarStyle        string                       `json:"bar_style,omitempty"`        // "" is the default bar, "mini" shows only a compact microphone icon.
-	Hotkey          string                       `json:"hotkey,omitempty"`           // e.g. "ctrl+alt+space"; see desktop.SetHotkey
-	Sound           string                       `json:"sound,omitempty"`            // "" plays chimes, "off" is silent.
-	ListeningSound  string                       `json:"listening_sound,omitempty"`  // "", "pulse", "tick", or "ambient" continuous cue while listening.
-	Autostart       string                       `json:"autostart,omitempty"`        // "on" launches at sign-in.
-	Replacements    []ReplaceRule                `json:"replacements,omitempty"`     // Keyword replacement rules applied to recognized text.
-	BarWidth        int                          `json:"bar_width,omitempty"`        // Floating bar width in 96-DPI DIPs; 0 uses default.
-	BarHeight       int                          `json:"bar_height,omitempty"`       // Floating bar height in 96-DPI DIPs; 0 uses default.
+	Microphone        string                       `json:"microphone,omitempty"`         // Device ID; empty is the system default.
+	EchoCancel        string                       `json:"echo_cancel,omitempty"`        // "" enables Windows AEC, "off" disables it.
+	DuckVolume        string                       `json:"duck_volume,omitempty"`        // "on" lowers system volume while dictating.
+	Provider          string                       `json:"provider,omitempty"`           // Active ASR provider ID; empty picks first available.
+	ProviderOptions   map[string]map[string]string `json:"provider_options,omitempty"`   // Per-provider option values.
+	Typing            string                       `json:"typing,omitempty"`             // session.Typings
+	Punctuation       string                       `json:"punctuation,omitempty"`        // session.Punctuations
+	AutoStop          string                       `json:"auto_stop,omitempty"`          // session.AutoStops
+	HideDelay         string                       `json:"hide_delay,omitempty"`         // Seconds before hiding the bar after dictation; "" defaults to 3, "0" hides immediately.
+	BarStyle          string                       `json:"bar_style,omitempty"`          // "" is the default bar, "mini" shows only a compact microphone icon.
+	Hotkey            string                       `json:"hotkey,omitempty"`             // e.g. "ctrl+alt+space"; see desktop.SetHotkey
+	Sound             string                       `json:"sound,omitempty"`              // "" plays chimes, "off" is silent.
+	ListeningSound    string                       `json:"listening_sound,omitempty"`    // "", "pulse", "tick", or "ambient" continuous cue while listening.
+	ListeningVolume   string                       `json:"listening_volume,omitempty"`   // Listening cue volume percentage (1-100); "" defaults to 25.
+	ListeningInterval string                       `json:"listening_interval,omitempty"` // Listening cue interval in seconds (0.2-10); "" defaults to 1.
+	Autostart         string                       `json:"autostart,omitempty"`          // "on" launches at sign-in.
+	Replacements      []ReplaceRule                `json:"replacements,omitempty"`       // Keyword replacement rules applied to recognized text.
+	BarWidth          int                          `json:"bar_width,omitempty"`          // Floating bar width in 96-DPI DIPs; 0 uses default.
+	BarHeight         int                          `json:"bar_height,omitempty"`         // Floating bar height in 96-DPI DIPs; 0 uses default.
 }
 
 const DefaultHideDelayMs = 3000
@@ -64,6 +66,34 @@ func (c Config) DuckVolumeEnabled() bool { return c.DuckVolume == "on" }
 func (c Config) SoundEnabled() bool      { return c.Sound != "off" }
 func (c Config) AutostartEnabled() bool  { return c.Autostart == "on" }
 func (c Config) MiniBar() bool           { return c.BarStyle == "mini" }
+
+// ListeningVolumeScale returns the listening cue volume as a 0.01..1.0 scale,
+// defaulting to 0.25 (25%) when empty or invalid.
+func (c Config) ListeningVolumeScale() float64 {
+	s := strings.TrimSpace(c.ListeningVolume)
+	if s == "" {
+		return 0.25
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0.25
+	}
+	return max(1, min(v, 100)) / 100
+}
+
+// ListeningIntervalSec returns the listening cue repeat/breath interval in
+// seconds (0.2..10), defaulting to 1.0 when empty or invalid.
+func (c Config) ListeningIntervalSec() float64 {
+	s := strings.TrimSpace(c.ListeningInterval)
+	if s == "" {
+		return 1.0
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 1.0
+	}
+	return max(0.2, min(v, 10))
+}
 
 // HideDelayMs returns the configured auto-hide delay in milliseconds, defaulting
 // to DefaultHideDelayMs when empty or invalid and clamping to 3600 seconds.

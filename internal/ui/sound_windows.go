@@ -8,6 +8,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/KotoType/KotoType/internal/config"
 )
 
 var playSound = windows.NewLazySystemDLL("winmm.dll").NewProc("PlaySoundW")
@@ -55,57 +57,66 @@ func chime(notes ...float64) []byte {
 	return wrapWAV(rate, pcm)
 }
 
-// pulseLoop synthesizes a 1-second seamless loop with one very soft, warm
-// sine swell (~392 Hz, G4) per second. Gentle attack/release avoids startling
-// clicks and stays well below speech level.
-func pulseLoop() []byte {
+func clampSample(v float64) int16 {
+	if v > 1 {
+		v = 1
+	} else if v < -1 {
+		v = -1
+	}
+	return int16(v * 32767)
+}
+
+// synthListeningWav builds a seamless looping WAV for the given mode,
+// volume scale (0.01..1.0), and interval/breath period in seconds (0.2..10).
+func synthListeningWav(mode string, volScale, intervalSec float64) []byte {
 	const rate = 44100
-	pcm := make([]byte, 0, rate*2)
-	for i := range rate {
-		t := float64(i) / rate
-		var v float64
-		if t < 0.16 {
-			// Smooth raised-cosine fade-in (35 ms) + exponential warm tail.
-			attack := 1.0
-			if t < 0.035 {
-				attack = 0.5 - 0.5*math.Cos(math.Pi*t/0.035)
+	samples := max(1, int(math.Round(rate*intervalSec)))
+	pcm := make([]byte, 0, samples*2)
+
+	switch mode {
+	case "pulse":
+		gain := 0.34 * volScale
+		dur := min(0.16, intervalSec*0.75)
+		for i := range samples {
+			t := float64(i) / rate
+			var v float64
+			if t < dur {
+				attack := 1.0
+				if t < 0.035 {
+					attack = 0.5 - 0.5*math.Cos(math.Pi*t/0.035)
+				}
+				env := attack * math.Exp(-t*22)
+				v = gain * env * (math.Sin(2*math.Pi*392*t) + 0.18*math.Sin(2*math.Pi*784*t))
 			}
-			env := attack * math.Exp(-t*22)
-			v = 0.085 * env * (math.Sin(2*math.Pi*392*t) + 0.18*math.Sin(2*math.Pi*784*t))
+			pcm = binary.LittleEndian.AppendUint16(pcm, uint16(clampSample(v)))
 		}
-		pcm = binary.LittleEndian.AppendUint16(pcm, uint16(int16(v*32767)))
-	}
-	return wrapWAV(rate, pcm)
-}
-
-// tickLoop synthesizes a 1-second seamless loop with one subtle muted woody
-// tap (~260 Hz) per second.
-func tickLoop() []byte {
-	const rate = 44100
-	pcm := make([]byte, 0, rate*2)
-	for i := range rate {
-		t := float64(i) / rate
-		var v float64
-		if t < 0.055 {
-			attack := math.Min(1, t/0.004)
-			env := attack * math.Exp(-t*75)
-			v = 0.095 * env * math.Sin(2*math.Pi*260*t)
+	case "tick":
+		gain := 0.38 * volScale
+		dur := min(0.055, intervalSec*0.5)
+		for i := range samples {
+			t := float64(i) / rate
+			var v float64
+			if t < dur {
+				attack := math.Min(1, t/0.004)
+				env := attack * math.Exp(-t*75)
+				v = gain * env * math.Sin(2*math.Pi*260*t)
+			}
+			pcm = binary.LittleEndian.AppendUint16(pcm, uint16(clampSample(v)))
 		}
-		pcm = binary.LittleEndian.AppendUint16(pcm, uint16(int16(v*32767)))
-	}
-	return wrapWAV(rate, pcm)
-}
-
-// ambientLoop synthesizes a 1-second seamless low-volume warm breathing bed
-// (196 Hz + 294 Hz, exact integer cycle counts so loop boundaries are click-free).
-func ambientLoop() []byte {
-	const rate = 44100
-	pcm := make([]byte, 0, rate*2)
-	for i := range rate {
-		t := float64(i) / rate
-		breath := 0.55 + 0.45*(0.5-0.5*math.Cos(2*math.Pi*t))
-		v := 0.038 * breath * (0.7*math.Sin(2*math.Pi*196*t) + 0.3*math.Sin(2*math.Pi*294*t))
-		pcm = binary.LittleEndian.AppendUint16(pcm, uint16(int16(v*32767)))
+	case "ambient":
+		gain := 0.15 * volScale
+		// Round carrier cycle counts to integers so the loop boundary is click-free.
+		dur := float64(samples) / rate
+		c1 := math.Max(1, math.Round(196*dur))
+		c2 := math.Max(1, math.Round(294*dur))
+		for i := range samples {
+			frac := float64(i) / float64(samples)
+			breath := 0.55 + 0.45*(0.5-0.5*math.Cos(2*math.Pi*frac))
+			v := gain * breath * (0.7*math.Sin(2*math.Pi*c1*frac) + 0.3*math.Sin(2*math.Pi*c2*frac))
+			pcm = binary.LittleEndian.AppendUint16(pcm, uint16(clampSample(v)))
+		}
+	default:
+		return nil
 	}
 	return wrapWAV(rate, pcm)
 }
@@ -113,26 +124,15 @@ func ambientLoop() []byte {
 var (
 	startSound = chime(880, 1318.5) // A5 -> E6
 	stopSound  = chime(1318.5, 880)
-	pulseWav   = pulseLoop()
-	tickWav    = tickLoop()
-	ambientWav = ambientLoop()
 
-	soundMu      sync.Mutex
-	soundGen     uint64
-	soundLooping bool
+	soundMu       sync.Mutex
+	soundGen      uint64
+	soundLooping  bool
+	activeLoopWav []byte // Keeps the memory buffer alive while PlaySoundW loops asynchronously.
 )
 
-func listeningWav(mode string) []byte {
-	switch mode {
-	case "pulse":
-		return pulseWav
-	case "tick":
-		return tickWav
-	case "ambient":
-		return ambientWav
-	default:
-		return nil
-	}
+func listeningWav(c config.Config) []byte {
+	return synthListeningWav(c.ListeningSound, c.ListeningVolumeScale(), c.ListeningIntervalSec())
 }
 
 func play(wav []byte) {
@@ -145,8 +145,8 @@ func play(wav []byte) {
 
 // startListeningSound loops the configured listening cue; when delay is true,
 // it waits briefly so the opening chime finishes cleanly first.
-func startListeningSound(mode string, delay bool) {
-	wav := listeningWav(mode)
+func startListeningSound(c config.Config, delay bool) {
+	wav := listeningWav(c)
 	if wav == nil {
 		stopListeningSound()
 		return
@@ -163,6 +163,7 @@ func startListeningSound(mode string, delay bool) {
 			return
 		}
 		soundLooping = true
+		activeLoopWav = wav
 		soundMu.Unlock()
 		playSound.Call(uintptr(unsafe.Pointer(&wav[0])), 0, sndMemory|sndAsync|sndLoop|sndNoDefault)
 	}
@@ -186,9 +187,10 @@ func stopListeningSound() {
 	}
 }
 
-// previewListeningSound plays mode briefly so the user can audition it in settings.
-func previewListeningSound(mode string) {
-	wav := listeningWav(mode)
+// previewListeningSound plays c's listening cue briefly so the user can audition
+// volume and interval changes immediately in settings.
+func previewListeningSound(c config.Config) {
+	wav := listeningWav(c)
 	if wav == nil {
 		stopListeningSound()
 		return
@@ -197,9 +199,12 @@ func previewListeningSound(mode string) {
 	soundGen++
 	gen := soundGen
 	soundLooping = true
+	activeLoopWav = wav
 	soundMu.Unlock()
 	playSound.Call(uintptr(unsafe.Pointer(&wav[0])), 0, sndMemory|sndAsync|sndLoop|sndNoDefault)
-	time.AfterFunc(2200*time.Millisecond, func() {
+	dur := max(2200*time.Millisecond, time.Duration(c.ListeningIntervalSec()*2.1*float64(time.Second)))
+	dur = min(dur, 4500*time.Millisecond)
+	time.AfterFunc(dur, func() {
 		soundMu.Lock()
 		if soundGen != gen {
 			soundMu.Unlock()

@@ -30,7 +30,7 @@ import (
 const (
 	settingsStyle   = wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren
 	settingsW       = 760 // Client width in 96-DPI DIPs.
-	settingsFixedH  = 510 // Compact fixed client height in 96-DPI DIPs (navigable pages).
+	settingsFixedH  = 536 // Compact fixed client height in 96-DPI DIPs (navigable pages).
 	maxFieldEditLen = 8192
 
 	tabRecognition = 0
@@ -706,8 +706,10 @@ func commitConfig(prev config.Config) {
 			invalidateRect.Call(bar.hwnd, 0, 0)
 		}
 	}
-	if app.cfg.ListeningSound != prev.ListeningSound {
-		previewListeningSound(app.cfg.ListeningSound)
+	if app.cfg.ListeningSound != prev.ListeningSound ||
+		app.cfg.ListeningVolume != prev.ListeningVolume ||
+		app.cfg.ListeningInterval != prev.ListeningInterval {
+		previewListeningSound(app.cfg)
 	}
 	saveConfig()
 	if app.cfg.Hotkey != prev.Hotkey {

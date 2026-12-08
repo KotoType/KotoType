@@ -367,7 +367,7 @@ func applyState(s session.State) {
 		bar.pulseStart = time.Now()
 		bar.smoothLevel = 0
 		setTimer.Call(bar.hwnd, pulseTimer, pulseInterval, 0)
-		startListeningSound(app.cfg.ListeningSound, app.cfg.SoundEnabled())
+		startListeningSound(app.cfg, app.cfg.SoundEnabled())
 	} else if s.Phase != session.Listening && was == session.Listening {
 		killTimer.Call(bar.hwnd, pulseTimer)
 		bar.pulseStart = time.Time{}
