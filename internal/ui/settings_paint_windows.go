@@ -1,124 +1,222 @@
 package ui
 
 import (
-	"math"
+	"fmt"
 
 	"github.com/KotoType/KotoType/internal/config"
 	"github.com/KotoType/KotoType/internal/desktop"
 )
 
-// computeSettingsLayout lays out every card and control in 96-DPI DIPs.
+var settingsNavItems = [tabCount]struct {
+	icon  string
+	label string
+}{
+	{icon: "\ue720", label: "语音识别"},
+	{icon: "\ue767", label: "输入与音频"},
+	{icon: "\ue8ab", label: "关键字替换"},
+	{icon: "\ue713", label: "常规与服务"},
+}
+
+func sectionTab(section string) int {
+	switch section {
+	case "识别":
+		return tabRecognition
+	case "输入":
+		return tabInput
+	case "常规":
+		return tabGeneral
+	default:
+		return tabGeneral
+	}
+}
+
+const replaceRowH = float32(38)
+
+func replaceVisibleCount() int {
+	h := settings.replaceListR.height()
+	if h <= 0 {
+		return 0
+	}
+	return max(1, int(h/replaceRowH))
+}
+
+// computeSettingsLayout lays out the left navigation rail and the active page's
+// cards and controls in 96-DPI DIPs inside a fixed, compact window.
 func computeSettingsLayout() {
 	const (
-		marginX  = 20
-		leftW    = 404
-		colGap   = 16
-		rightX   = marginX + leftW + colGap
-		rightW   = settingsW - marginX - rightX
-		rowH     = 38
-		titleH   = 20
-		titleGap = 4
-		cardGap  = 10
+		navL          = float32(12)
+		navW          = float32(146)
+		navItemH      = float32(38)
+		navGap        = float32(4)
+		contentL      = float32(174)
+		contentR      = float32(settingsW - 20)
+		contentW      = contentR - contentL
+		contentTop    = float32(16)
+		contentBottom = float32(settingsFixedH - 44)
+		rowH          = float32(38)
+		titleH        = float32(20)
+		titleGap      = float32(4)
+		cardGap       = float32(12)
 	)
 
+	settings.height = settingsFixedH
+
+	// Left navigation rail items.
+	for i := range tabCount {
+		y := contentTop + float32(i)*(navItemH+navGap)
+		settings.navRects[i] = rectF{navL, y, navL + navW, y + navItemH}
+	}
+	settings.aboutRect = rectF{navL, settingsFixedH - 44, navL + navW, settingsFixedH - 12}
+	settings.footerY = settingsFixedH - 38
+
+	// Group dynamic form rows by section and assign each to its navigation tab.
 	settings.cards = settings.cards[:0]
-	y := float32(16)
+	tabY := [tabCount]float32{contentTop, contentTop, contentTop, contentTop}
 	for i := 0; i < len(settings.form); {
 		title := settings.form[i].section
+		tab := sectionTab(title)
 		start := i
 		i++
 		for i < len(settings.form) && settings.form[i].section == "" {
 			i++
 		}
 		count := i - start
+		y := tabY[tab]
 		cardTop := y + titleH + titleGap
 		cardBottom := cardTop + float32(count)*rowH
 		settings.cards = append(settings.cards, cardGroup{
+			tab:    tab,
 			title:  title,
 			titleY: y,
-			rect:   rectF{marginX, cardTop, marginX + leftW, cardBottom},
+			rect:   rectF{contentL, cardTop, contentR, cardBottom},
 			first:  start,
 			count:  count,
 		})
 		for j := 0; j < count; j++ {
 			idx := start + j
 			ry := cardTop + float32(j)*rowH
-			settings.rows[idx].rowRect = rectF{marginX, ry, marginX + leftW, ry + rowH}
+			settings.rows[idx].tab = tab
+			settings.rows[idx].rowRect = rectF{contentL, ry, contentR, ry + rowH}
 			switch {
 			case idx == 0:
 				const refreshW, gap = 30, 6
-				settings.provRefreshRect = rectF{marginX + leftW - 14 - refreshW, ry + 5, marginX + leftW - 14, ry + rowH - 5}
-				settings.rows[idx].box = rectF{marginX + 132, ry + 5, settings.provRefreshRect.L - gap, ry + rowH - 5}
+				settings.provRefreshRect = rectF{contentR - 14 - refreshW, ry + 5, contentR - 14, ry + rowH - 5}
+				settings.rows[idx].box = rectF{contentL + 132, ry + 5, settings.provRefreshRect.L - gap, ry + rowH - 5}
 			case settings.form[idx].kind == fieldToggle:
-				settings.rows[idx].box = rectF{marginX + leftW - 96, ry + 5, marginX + leftW - 14, ry + rowH - 5}
+				settings.rows[idx].box = rectF{contentR - 96, ry + 5, contentR - 14, ry + rowH - 5}
 			case settings.form[idx].kind == fieldNumber:
-				settings.rows[idx].box = rectF{marginX + 132, ry + 5, marginX + 132 + 76, ry + rowH - 5}
+				settings.rows[idx].box = rectF{contentL + 132, ry + 5, contentL + 132 + 76, ry + rowH - 5}
 			default:
-				settings.rows[idx].box = rectF{marginX + 132, ry + 5, marginX + leftW - 14, ry + rowH - 5}
+				settings.rows[idx].box = rectF{contentL + 132, ry + 5, contentR - 14, ry + rowH - 5}
 			}
 		}
-		y = cardBottom + cardGap
+		tabY[tab] = cardBottom + cardGap
 	}
-	leftBottom := y - cardGap
 
-	// Append the config-location row to the last ("常规") card.
-	if n := len(settings.cards); n > 0 {
-		ry := settings.cards[n-1].rect.B
-		settings.cards[n-1].rect.B += rowH
-		settings.cfgRowRect = rectF{marginX, ry, marginX + leftW, ry + rowH}
+	// Append the config-location row to the "常规" card on tabGeneral.
+	for i := range settings.cards {
+		if settings.cards[i].tab != tabGeneral {
+			continue
+		}
+		ry := settings.cards[i].rect.B
+		settings.cards[i].rect.B += rowH
+		settings.cfgRowRect = rectF{contentL, ry, contentR, ry + rowH}
 		const dirBtnW, gap = 88, 6
-		settings.cfgDirRect = rectF{marginX + leftW - 14 - dirBtnW, ry + 5, marginX + leftW - 14, ry + rowH - 5}
-		settings.cfgLocRect = rectF{marginX + 132, ry + 5, settings.cfgDirRect.L - gap, ry + rowH - 5}
-		leftBottom = settings.cards[n-1].rect.B
+		settings.cfgDirRect = rectF{contentR - 14 - dirBtnW, ry + 5, contentR - 14, ry + rowH - 5}
+		settings.cfgLocRect = rectF{contentL + 132, ry + 5, settings.cfgDirRect.L - gap, ry + rowH - 5}
+		tabY[tabGeneral] = settings.cards[i].rect.B + cardGap
+		break
 	}
 
-	// Right column: compact text service card on top, live test card filling
-	// the remaining height down to leftBottom.
-	settings.tipTitleY = 16
-	const tipCardBottom = float32(172)
-	settings.tipCardRect = rectF{rightX, settings.tipTitleY + titleH + titleGap, rightX + rightW, tipCardBottom}
-	settings.tipInstRect = rectF{rightX + 14, tipCardBottom - 44, rightX + 122, tipCardBottom - 12}
-	settings.tipUninRect = rectF{rightX + 130, tipCardBottom - 44, rightX + 226, tipCardBottom - 12}
-
-	settings.testTitleY = tipCardBottom + cardGap
+	// Tab 0 (语音识别): live recognition test card fills the space below the provider card.
+	settings.testTitleY = tabY[tabRecognition]
 	testTop := settings.testTitleY + titleH + titleGap
-	settings.testCardR = rectF{rightX, testTop, rightX + rightW, leftBottom}
-	settings.testBtnRect = rectF{rightX + 14, testTop + 14, rightX + 124, testTop + 46}
-	settings.testStatR = rectF{rightX + 134, testTop + 11, rightX + rightW - 14, testTop + 49}
-	settings.testLvlRect = rectF{rightX + 14, testTop + 58, rightX + rightW - 14, testTop + 64}
-	settings.testBoxRect = rectF{rightX + 14, testTop + 76, rightX + rightW - 14, leftBottom - 14}
+	testBottom := max(testTop+150, contentBottom)
+	settings.testCardR = rectF{contentL, testTop, contentR, testBottom}
+	settings.testBtnRect = rectF{contentL + 14, testTop + 14, contentL + 124, testTop + 46}
+	settings.testStatR = rectF{contentL + 134, testTop + 11, contentR - 14, testTop + 49}
+	settings.testLvlRect = rectF{contentL + 14, testTop + 56, contentR - 14, testTop + 62}
+	settings.testBoxRect = rectF{contentL + 14, testTop + 72, contentR - 14, testBottom - 14}
 
-	settings.footerY = leftBottom + 12
-	aboutLabel := "关于 KotoType " + app.opts.Version
-	aboutW, _ := measureText(aboutLabel, textFont{size: 12.5, middle: true}, 400)
-	aboutBtnW := float32(math.Ceil(float64(aboutW))) + 34
-	settings.aboutRect = rectF{settingsW - marginX - aboutBtnW, settings.footerY, settingsW - marginX, settings.footerY + 32}
+	// Tab 2 (关键字替换): add-rule bar on top, scrollable rule list below.
+	addCardTop := contentTop + titleH + titleGap
+	settings.replaceAddCardR = rectF{contentL, addCardTop, contentR, addCardTop + 54}
+	const addBtnW, arrowW, pad = float32(72), float32(28), float32(12)
+	inputW := (contentW - pad*2 - addBtnW - 8 - arrowW) / 2
+	inY1, inY2 := addCardTop+12, addCardTop+42
+	settings.replaceFromRect = rectF{contentL + pad, inY1, contentL + pad + inputW, inY2}
+	settings.replaceToRect = rectF{settings.replaceFromRect.R + arrowW, inY1, settings.replaceFromRect.R + arrowW + inputW, inY2}
+	settings.replaceAddBtnR = rectF{contentR - pad - addBtnW, inY1, contentR - pad, inY2}
 
-	settings.height = settings.footerY + 32 + 14
+	listTop := settings.replaceAddCardR.B + cardGap + titleH + titleGap
+	settings.replaceListR = rectF{contentL, listTop, contentR, contentBottom}
+	vis := replaceVisibleCount()
+	maxScroll := max(0, len(app.cfg.Replacements)-vis)
+	settings.replaceScroll = max(0, min(settings.replaceScroll, maxScroll))
+	settings.replaceDelRects = settings.replaceDelRects[:0]
+	for i := 0; i < vis && settings.replaceScroll+i < len(app.cfg.Replacements); i++ {
+		ry := settings.replaceListR.T + float32(i)*replaceRowH
+		settings.replaceDelRects = append(settings.replaceDelRects, rectF{contentR - 42, ry + 5, contentR - 14, ry + replaceRowH - 5})
+	}
+
+	// Tab 3 (常规与服务): TSF text service card below the general card.
+	settings.tipTitleY = tabY[tabGeneral]
+	tipTop := settings.tipTitleY + titleH + titleGap
+	tipBottom := min(contentBottom, tipTop+148)
+	if tipBottom < tipTop+116 {
+		tipBottom = tipTop + 116
+	}
+	settings.tipCardRect = rectF{contentL, tipTop, contentR, tipBottom}
+	settings.tipInstRect = rectF{contentL + 14, tipBottom - 44, contentL + 122, tipBottom - 12}
+	settings.tipUninRect = rectF{contentL + 130, tipBottom - 44, contentL + 226, tipBottom - 12}
 }
 
 func settingsHit(xPx, yPx int32) int {
 	x, y := settings.canvas.pixels(xPx), settings.canvas.pixels(yPx)
+	for i := range tabCount {
+		if settings.navRects[i].contains(x, y) {
+			return ctrlTabBase + i
+		}
+	}
+	if settings.aboutRect.contains(x, y) {
+		return ctrlAbout
+	}
 	for i := range settings.rows {
+		if settings.rows[i].tab != settings.activeTab {
+			continue
+		}
 		if !settings.form[i].kind.isEdit() && settings.rows[i].enabled && settings.rows[i].box.contains(x, y) {
 			return i
 		}
 	}
-	switch {
-	case app.opts.Providers != nil && settings.provRefreshRect.contains(x, y):
-		return ctrlRefreshProviders
-	case settings.cfgLocRect.contains(x, y):
-		return ctrlCfgLoc
-	case settings.cfgDirRect.contains(x, y):
-		return ctrlCfgDir
-	case settings.tipCanInstall && settings.tipInstRect.contains(x, y):
-		return ctrlTipInstall
-	case settings.tipCanUninst && settings.tipUninRect.contains(x, y):
-		return ctrlTipUninstall
-	case settings.testBtnRect.contains(x, y):
-		return ctrlTest
-	case settings.aboutRect.contains(x, y):
-		return ctrlAbout
+	switch settings.activeTab {
+	case tabRecognition:
+		if app.opts.Providers != nil && settings.provRefreshRect.contains(x, y) {
+			return ctrlRefreshProviders
+		}
+		if settings.testBtnRect.contains(x, y) {
+			return ctrlTest
+		}
+	case tabReplace:
+		if settings.replaceAddBtnR.contains(x, y) {
+			return ctrlReplaceAdd
+		}
+		for i, r := range settings.replaceDelRects {
+			if r.contains(x, y) {
+				return ctrlReplaceDelBase + settings.replaceScroll + i
+			}
+		}
+	case tabGeneral:
+		switch {
+		case settings.cfgLocRect.contains(x, y):
+			return ctrlCfgLoc
+		case settings.cfgDirRect.contains(x, y):
+			return ctrlCfgDir
+		case settings.tipCanInstall && settings.tipInstRect.contains(x, y):
+			return ctrlTipInstall
+		case settings.tipCanUninst && settings.tipUninRect.contains(x, y):
+			return ctrlTipUninstall
+		}
 	}
 	return ctrlNone
 }
@@ -204,8 +302,57 @@ func paintSettings() {
 	sectionFont := textFont{size: 13.5, bold: true, middle: true}
 	labelFont := textFont{size: 13.5, middle: true}
 
-	// Left column: grouped setting cards.
-	for gi, g := range settings.cards {
+	// Left navigation rail (Windows 11 NavigationView style).
+	for i, item := range settingsNavItems {
+		r := settings.navRects[i]
+		active := settings.activeTab == i
+		hovered := settings.hover == ctrlTabBase+i
+		pressed := settings.pressed == ctrlTabBase+i
+		switch {
+		case active && pressed && hovered:
+			c.fill(r, 6, th.itemPressed)
+		case active:
+			c.fill(r, 6, th.card)
+		case pressed && hovered:
+			c.fill(r, 6, th.itemPressed)
+		case hovered:
+			c.fill(r, 6, th.itemHover)
+		}
+		if active {
+			pill := rectF{r.L + 2, r.T + 10, r.L + 5, r.B - 10}
+			c.fill(pill, 1.5, th.accent)
+		}
+		fg := th.subtle
+		if active || hovered {
+			fg = th.text
+		}
+		iconCol := fg
+		if active {
+			iconCol = th.accent
+		}
+		c.text(item.icon, rectF{r.L + 12, r.T, r.L + 30, r.B}, textFont{size: 13.5, icon: true, align: 2, middle: true}, iconCol)
+		c.text(item.label, rectF{r.L + 38, r.T, r.R - 8, r.B}, textFont{size: 13.5, bold: active, middle: true}, fg)
+	}
+
+	// Subtle vertical divider between navigation rail and page content.
+	c.line(164.5, 14, 164.5, settingsFixedH-14, 1, th.divider)
+
+	// About button pinned at the bottom of the navigation rail.
+	if settings.hover == ctrlAbout {
+		bg := th.itemHover
+		if settings.pressed == ctrlAbout {
+			bg = th.itemPressed
+		}
+		c.fill(settings.aboutRect, 6, bg)
+	}
+	c.text("\ue946", rectF{settings.aboutRect.L + 10, settings.aboutRect.T, settings.aboutRect.L + 28, settings.aboutRect.B}, textFont{size: 13, icon: true, align: 2, middle: true}, th.accent)
+	c.text("关于 "+app.opts.Version, rectF{settings.aboutRect.L + 34, settings.aboutRect.T, settings.aboutRect.R - 6, settings.aboutRect.B}, textFont{size: 12.5, middle: true}, th.accent)
+
+	// Active page's form cards.
+	for _, g := range settings.cards {
+		if g.tab != settings.activeTab {
+			continue
+		}
 		c.text(g.title, rectF{g.rect.L + 2, g.titleY, g.rect.R, g.titleY + 20}, sectionFont, th.text)
 		c.fill(g.rect, 8, th.card)
 		c.stroke(g.rect.inset(0.5), 7.5, 1, th.border)
@@ -274,8 +421,8 @@ func paintSettings() {
 			}
 		}
 
-		// Config location selector + open-folder button at the bottom of the last card.
-		if gi == len(settings.cards)-1 {
+		// Config location selector + open-folder button at the bottom of the general card.
+		if g.tab == tabGeneral {
 			c.line(g.rect.L+14, settings.cfgRowRect.T+0.5, g.rect.R-14, settings.cfgRowRect.T+0.5, 1, th.divider)
 			c.text("配置位置", rectF{settings.cfgRowRect.L + 14, settings.cfgRowRect.T, settings.cfgRowRect.L + 126, settings.cfgRowRect.B}, labelFont, th.text)
 
@@ -302,73 +449,123 @@ func paintSettings() {
 		}
 	}
 
-	// Right top card: TSF text service status and actions.
-	c.text("输入法服务", rectF{settings.tipCardRect.L + 2, settings.tipTitleY, settings.tipCardRect.R, settings.tipTitleY + 20}, sectionFont, th.text)
-	c.fill(settings.tipCardRect, 8, th.card)
-	c.stroke(settings.tipCardRect.inset(0.5), 7.5, 1, th.border)
+	// Page-specific cards.
+	switch settings.activeTab {
+	case tabRecognition:
+		c.text("实时测试", rectF{settings.testCardR.L + 2, settings.testTitleY, settings.testCardR.R, settings.testTitleY + 20}, sectionFont, th.text)
+		c.fill(settings.testCardR, 8, th.card)
+		c.stroke(settings.testCardR.inset(0.5), 7.5, 1, th.border)
 
-	dotCol := th.disabled
-	switch {
-	case settings.tipBusy || (settings.tipState.Installed && !settings.tipState.Current):
-		dotCol = th.warn
-	case settings.tipState.Current:
-		dotCol = th.ok
+		testLbl, testIcon := "开始测试", "\ue720"
+		if settings.testRunning {
+			testLbl, testIcon = "停止测试", "\ue71a"
+		}
+		drawButton(c, settings.testBtnRect, testLbl, testIcon, true, true, settings.hover == ctrlTest, settings.pressed == ctrlTest)
+		c.text(settings.testStatus, settings.testStatR, textFont{size: 12, wrap: true, clipped: true}, th.subtle)
+
+		c.fill(settings.testLvlRect, 3, th.divider)
+		if lvl := float32(max(0, min(settings.testLevel, 1))); lvl > 0.01 {
+			fillW := max(6, settings.testLvlRect.width()*lvl)
+			c.fill(rectF{settings.testLvlRect.L, settings.testLvlRect.T, settings.testLvlRect.L + fillW, settings.testLvlRect.B}, 3, th.accent)
+		}
+
+		editBg, _, _ := testEditColors()
+		c.fill(settings.testBoxRect, 6, editBg)
+		if settings.testEditFocused {
+			c.stroke(settings.testBoxRect.inset(0.75), 5.5, 1.5, th.accent)
+		} else {
+			c.stroke(settings.testBoxRect.inset(0.5), 5.5, 1, th.controlBorder)
+		}
+
+	case tabReplace:
+		c.text("添加替换规则", rectF{settings.replaceAddCardR.L + 2, 16, settings.replaceAddCardR.R, 36}, sectionFont, th.text)
+		c.fill(settings.replaceAddCardR, 8, th.card)
+		c.stroke(settings.replaceAddCardR.inset(0.5), 7.5, 1, th.border)
+
+		editBg, _, _ := testEditColors()
+		drawEditFrame := func(r rectF, focused bool) {
+			c.fill(r, 4, editBg)
+			if focused {
+				c.stroke(r.inset(0.75), 3.5, 1.5, th.accent)
+			} else {
+				c.stroke(r.inset(0.5), 3.5, 1, th.controlBorder)
+			}
+		}
+		drawEditFrame(settings.replaceFromRect, settings.replaceFromFoc)
+		c.text("→", rectF{settings.replaceFromRect.R, settings.replaceFromRect.T, settings.replaceToRect.L, settings.replaceFromRect.B}, textFont{size: 14, align: 2, middle: true}, th.subtle)
+		drawEditFrame(settings.replaceToRect, settings.replaceToFoc)
+		drawButton(c, settings.replaceAddBtnR, "添加", "", true, true, settings.hover == ctrlReplaceAdd, settings.pressed == ctrlReplaceAdd)
+
+		listTitle := fmt.Sprintf("已添加规则（%d 条，长词优先匹配）", len(app.cfg.Replacements))
+		c.text(listTitle, rectF{settings.replaceListR.L + 2, settings.replaceListR.T - 24, settings.replaceListR.R, settings.replaceListR.T - 4}, sectionFont, th.text)
+		c.fill(settings.replaceListR, 8, th.card)
+		c.stroke(settings.replaceListR.inset(0.5), 7.5, 1, th.border)
+
+		if len(app.cfg.Replacements) == 0 {
+			c.text("暂无替换规则。在上方输入关键字并点击「添加」即可生效。", settings.replaceListR.inset(16), textFont{size: 13, align: 2, middle: true}, th.subtle)
+		} else {
+			vis := replaceVisibleCount()
+			colMid := settings.replaceListR.L + (settings.replaceListR.width()-56)/2
+			for i := 0; i < vis && settings.replaceScroll+i < len(app.cfg.Replacements); i++ {
+				idx := settings.replaceScroll + i
+				rule := app.cfg.Replacements[idx]
+				ry := settings.replaceListR.T + float32(i)*replaceRowH
+				if i > 0 {
+					c.line(settings.replaceListR.L+14, ry+0.5, settings.replaceListR.R-14, ry+0.5, 1, th.divider)
+				}
+				c.text(rule.From, rectF{settings.replaceListR.L + 14, ry, colMid - 14, ry + replaceRowH}, textFont{size: 13.5, middle: true}, th.text)
+				c.text("→", rectF{colMid - 14, ry, colMid + 14, ry + replaceRowH}, textFont{size: 13, align: 2, middle: true}, th.subtle)
+				toText, toCol := rule.To, th.text
+				if toText == "" {
+					toText, toCol = "（删除）", th.subtle
+				}
+				c.text(toText, rectF{colMid + 14, ry, settings.replaceListR.R - 48, ry + replaceRowH}, textFont{size: 13.5, middle: true}, toCol)
+				if i < len(settings.replaceDelRects) {
+					delCtrl := ctrlReplaceDelBase + idx
+					drawButton(c, settings.replaceDelRects[i], "", "\ue74d", false, true, settings.hover == delCtrl, settings.pressed == delCtrl)
+				}
+			}
+			// Subtle scrollbar indicator when rules overflow.
+			if len(app.cfg.Replacements) > vis {
+				track := rectF{settings.replaceListR.R - 5, settings.replaceListR.T + 6, settings.replaceListR.R - 2, settings.replaceListR.B - 6}
+				thumbH := max(24, track.height()*float32(vis)/float32(len(app.cfg.Replacements)))
+				ratio := float32(settings.replaceScroll) / float32(len(app.cfg.Replacements)-vis)
+				thumbY := track.T + (track.height()-thumbH)*ratio
+				c.fill(rectF{track.L, thumbY, track.R, thumbY + thumbH}, 1.5, th.subtle.alpha(0.35))
+			}
+		}
+
+	case tabGeneral:
+		c.text("输入法服务", rectF{settings.tipCardRect.L + 2, settings.tipTitleY, settings.tipCardRect.R, settings.tipTitleY + 20}, sectionFont, th.text)
+		c.fill(settings.tipCardRect, 8, th.card)
+		c.stroke(settings.tipCardRect.inset(0.5), 7.5, 1, th.border)
+
+		dotCol := th.disabled
+		switch {
+		case settings.tipBusy || (settings.tipState.Installed && !settings.tipState.Current):
+			dotCol = th.warn
+		case settings.tipState.Current:
+			dotCol = th.ok
+		}
+		c.circle(settings.tipCardRect.L+19, settings.tipCardRect.T+22, 4, dotCol)
+		c.text(settings.tipHeadline, rectF{settings.tipCardRect.L + 29, settings.tipCardRect.T + 12, settings.tipCardRect.R - 14, settings.tipCardRect.T + 32}, textFont{size: 13.5, bold: true, middle: true}, th.text)
+
+		detailRect := rectF{settings.tipCardRect.L + 14, settings.tipCardRect.T + 36, settings.tipCardRect.R - 14, settings.tipInstRect.T - 8}
+		if settings.tipError != "" {
+			c.text(settings.tipError, detailRect, textFont{size: 12, wrap: true, clipped: true}, th.danger)
+		} else {
+			c.text(settings.tipDetail, detailRect, textFont{size: 12.5, wrap: true, clipped: true}, th.subtle)
+		}
+		drawButton(c, settings.tipInstRect, settings.tipInstallLbl, "", settings.tipInstallPri, settings.tipCanInstall, settings.hover == ctrlTipInstall, settings.pressed == ctrlTipInstall)
+		drawButton(c, settings.tipUninRect, "卸载", "", false, settings.tipCanUninst, settings.hover == ctrlTipUninstall, settings.pressed == ctrlTipUninstall)
 	}
-	c.circle(settings.tipCardRect.L+19, settings.tipCardRect.T+22, 4, dotCol)
-	c.text(settings.tipHeadline, rectF{settings.tipCardRect.L + 29, settings.tipCardRect.T + 12, settings.tipCardRect.R - 14, settings.tipCardRect.T + 32}, textFont{size: 13.5, bold: true, middle: true}, th.text)
 
-	detailRect := rectF{settings.tipCardRect.L + 14, settings.tipCardRect.T + 36, settings.tipCardRect.R - 14, settings.tipInstRect.T - 8}
-	if settings.tipError != "" {
-		c.text(settings.tipError, detailRect, textFont{size: 12, wrap: true, clipped: true}, th.danger)
-	} else {
-		c.text(settings.tipDetail, detailRect, textFont{size: 12.5, wrap: true, clipped: true}, th.subtle)
-	}
-	drawButton(c, settings.tipInstRect, settings.tipInstallLbl, "", settings.tipInstallPri, settings.tipCanInstall, settings.hover == ctrlTipInstall, settings.pressed == ctrlTipInstall)
-	drawButton(c, settings.tipUninRect, "卸载", "", false, settings.tipCanUninst, settings.hover == ctrlTipUninstall, settings.pressed == ctrlTipUninstall)
-
-	// Right bottom card: live recognition test.
-	c.text("实时测试", rectF{settings.testCardR.L + 2, settings.testTitleY, settings.testCardR.R, settings.testTitleY + 20}, sectionFont, th.text)
-	c.fill(settings.testCardR, 8, th.card)
-	c.stroke(settings.testCardR.inset(0.5), 7.5, 1, th.border)
-
-	testLbl, testIcon := "开始测试", "\ue720"
-	if settings.testRunning {
-		testLbl, testIcon = "停止测试", "\ue71a"
-	}
-	drawButton(c, settings.testBtnRect, testLbl, testIcon, true, true, settings.hover == ctrlTest, settings.pressed == ctrlTest)
-	c.text(settings.testStatus, settings.testStatR, textFont{size: 12, wrap: true, clipped: true}, th.subtle)
-
-	// Smooth rounded audio level bar.
-	c.fill(settings.testLvlRect, 3, th.divider)
-	if lvl := float32(max(0, min(settings.testLevel, 1))); lvl > 0.01 {
-		fillW := max(6, settings.testLvlRect.width()*lvl)
-		c.fill(rectF{settings.testLvlRect.L, settings.testLvlRect.T, settings.testLvlRect.L + fillW, settings.testLvlRect.B}, 3, th.accent)
-	}
-
-	// Rounded frame around the native editable test EDIT control.
-	editBg, _, _ := testEditColors()
-	c.fill(settings.testBoxRect, 6, editBg)
-	if settings.testEditFocused {
-		c.stroke(settings.testBoxRect.inset(0.75), 5.5, 1.5, th.accent)
-	} else {
-		c.stroke(settings.testBoxRect.inset(0.5), 5.5, 1, th.controlBorder)
-	}
-
-	// Footer: save/load error or normal note on the left, dynamically sized About link on the right.
+	// Footer status notice on the right pane.
 	footerText, footerCol := "更改立即保存，从下一次听写开始生效。", th.subtle
 	if settings.saveError != "" {
 		footerText, footerCol = settings.saveError, th.danger
 	}
-	c.text(footerText, rectF{20, settings.footerY, settings.aboutRect.L - 12, settings.footerY + 32}, textFont{size: 12.5, middle: true}, footerCol)
-	if settings.hover == ctrlAbout {
-		bg := th.itemHover
-		if settings.pressed == ctrlAbout {
-			bg = th.itemPressed
-		}
-		c.fill(settings.aboutRect, 4, bg)
-	}
-	c.text("\ue946", rectF{settings.aboutRect.L + 8, settings.aboutRect.T, settings.aboutRect.L + 24, settings.aboutRect.B}, textFont{size: 13, icon: true, align: 2, middle: true}, th.accent)
-	c.text("关于 KotoType "+app.opts.Version, rectF{settings.aboutRect.L + 26, settings.aboutRect.T, settings.aboutRect.R - 8, settings.aboutRect.B}, textFont{size: 12.5, middle: true}, th.accent)
+	c.text(footerText, rectF{174, settings.footerY, settingsW - 20, settings.footerY + 28}, textFont{size: 12.5, middle: true}, footerCol)
 
 	c.end()
 }

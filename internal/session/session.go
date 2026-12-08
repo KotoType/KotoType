@@ -28,8 +28,8 @@ const (
 
 type State struct {
 	Phase   Phase
-	Message string // For Idle: why the last dictation ended.
-	Text    string // Raw transcript of the current dictation, unconfirmed words included.
+	Message string          // For Idle: why the last dictation ended.
+	Text    string          // Raw transcript of the current dictation, unconfirmed words included.
 	Anchor  image.Rectangle // Where the text goes, for placing the floating bar.
 	Placed  bool            // Anchor is meaningful.
 }
@@ -193,7 +193,12 @@ func (c *Controller) run(ctx, listening context.Context, target desktop.Target) 
 		defer audio.Duck()()
 	}
 	endPause, _ := time.ParseDuration(cfg.AutoStop)
-	writer := typist{target: target, confirmed: cfg.Typing == TypingConfirmed, punctuation: cfg.Punctuation}
+	writer := typist{
+		target:       target,
+		confirmed:    cfg.Typing == TypingConfirmed,
+		punctuation:  cfg.Punctuation,
+		replacements: cfg.Replacements,
+	}
 	var typeErr error
 	err := c.Recognize(ctx, cfg, endPause, func(recCtx context.Context, send func([]byte) error, ready func()) error {
 		// Capture follows both listening (user stopped speaking) and recCtx

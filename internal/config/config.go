@@ -20,6 +20,12 @@ import (
 // is the default configuration and old files keep working as settings grow.
 type Choice struct{ Value, Name string }
 
+// ReplaceRule replaces exact occurrences of From with To in recognized text.
+type ReplaceRule struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
 const (
 	LocationAppData  = "appdata"
 	LocationPortable = "portable"
@@ -44,7 +50,9 @@ type Config struct {
 	BarStyle        string                       `json:"bar_style,omitempty"`        // "" is the default bar, "mini" shows only a compact microphone icon.
 	Hotkey          string                       `json:"hotkey,omitempty"`           // e.g. "ctrl+alt+space"; see desktop.SetHotkey
 	Sound           string                       `json:"sound,omitempty"`            // "" plays chimes, "off" is silent.
+	ListeningSound  string                       `json:"listening_sound,omitempty"`  // "", "pulse", "tick", or "ambient" continuous cue while listening.
 	Autostart       string                       `json:"autostart,omitempty"`        // "on" launches at sign-in.
+	Replacements    []ReplaceRule                `json:"replacements,omitempty"`     // Keyword replacement rules applied to recognized text.
 	BarWidth        int                          `json:"bar_width,omitempty"`        // Floating bar width in 96-DPI DIPs; 0 uses default.
 	BarHeight       int                          `json:"bar_height,omitempty"`       // Floating bar height in 96-DPI DIPs; 0 uses default.
 }

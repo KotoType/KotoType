@@ -214,6 +214,17 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 			set:      func(c *config.Config, v string) { c.Sound = v },
 		},
 		field{
+			label: "听写中提示音",
+			choices: []config.Choice{
+				{Name: "关闭"},
+				{Value: "pulse", Name: "轻柔呼吸（每秒）"},
+				{Value: "tick", Name: "轻柔节拍（每秒）"},
+				{Value: "ambient", Name: "微弱环境底音"},
+			},
+			get: func(c *config.Config) string { return c.ListeningSound },
+			set: func(c *config.Config, v string) { c.ListeningSound = v },
+		},
+		field{
 			label:    "开机启动",
 			kind:     fieldToggle,
 			onValue:  "on",

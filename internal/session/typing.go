@@ -1,6 +1,7 @@
 package session
 
 import (
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -46,42 +47,69 @@ const (
 	otherMarks     = "，、；：,“”‘’《》〈〉（）【】…—"
 )
 
-// Format applies the punctuation setting locally on the recognized text. A "."
-// only counts as punctuation at the end of a sentence, so decimals and domain
-// names survive.
-func Format(text, punctuation string) string {
-	// English models start their output with a space.
-	text = strings.TrimLeft(text, " ")
-	if punctuation == PunctuationKeep {
+// ApplyReplacements replaces configured keywords in a single non-recursive pass,
+// preferring longer matches first so shorter rules never split longer ones.
+func ApplyReplacements(text string, rules []config.ReplaceRule) string {
+	if text == "" || len(rules) == 0 {
 		return text
 	}
-	runes := []rune(text)
-	var out strings.Builder
-	for i, r := range runes {
-		mark := strings.ContainsRune(sentenceEnders, r) ||
-			r == '.' && (i == len(runes)-1 || runes[i+1] == ' ') ||
-			punctuation != PunctuationNoFinal && strings.ContainsRune(otherMarks, r)
-		switch {
-		case !mark:
-			out.WriteRune(r)
-		case punctuation == PunctuationSpace:
-			out.WriteRune(' ')
+	valid := make([]config.ReplaceRule, 0, len(rules))
+	for _, r := range rules {
+		if r.From != "" {
+			valid = append(valid, r)
 		}
 	}
-	if punctuation != PunctuationSpace {
-		return out.String()
+	if len(valid) == 0 {
+		return text
 	}
-	// "Hello, world." became "Hello  world ": one space per gap, none trailing.
-	return strings.Join(strings.Fields(out.String()), " ")
+	sort.SliceStable(valid, func(i, j int) bool {
+		return len(valid[i].From) > len(valid[j].From)
+	})
+	pairs := make([]string, 0, len(valid)*2)
+	for _, r := range valid {
+		pairs = append(pairs, r.From, r.To)
+	}
+	return strings.NewReplacer(pairs...).Replace(text)
+}
+
+// Format applies the punctuation setting and optional keyword replacement rules
+// locally on the recognized text. A "." only counts as punctuation at the end
+// of a sentence, so decimals and domain names survive.
+func Format(text, punctuation string, rules ...config.ReplaceRule) string {
+	// English models start their output with a space.
+	text = strings.TrimLeft(text, " ")
+	if punctuation != PunctuationKeep {
+		runes := []rune(text)
+		var out strings.Builder
+		for i, r := range runes {
+			mark := strings.ContainsRune(sentenceEnders, r) ||
+				r == '.' && (i == len(runes)-1 || runes[i+1] == ' ') ||
+				punctuation != PunctuationNoFinal && strings.ContainsRune(otherMarks, r)
+			switch {
+			case !mark:
+				out.WriteRune(r)
+			case punctuation == PunctuationSpace:
+				out.WriteRune(' ')
+			}
+		}
+		if punctuation != PunctuationSpace {
+			text = out.String()
+		} else {
+			// "Hello, world." became "Hello  world ": one space per gap, none trailing.
+			text = strings.Join(strings.Fields(out.String()), " ")
+		}
+	}
+	return ApplyReplacements(text, rules)
 }
 
 // typist keeps the external text field's active composition equal to the
 // formatted transcript. In confirmed mode only the stable prefix is composed.
 type typist struct {
-	target      desktop.Target
-	confirmed   bool
-	punctuation string
-	composed    string
+	target       desktop.Target
+	confirmed    bool
+	punctuation  string
+	replacements []config.ReplaceRule
+	composed     string
 }
 
 func (t *typist) update(text string, stable int) error {
@@ -92,7 +120,7 @@ func (t *typist) update(text string, stable int) error {
 		}
 		text = text[:stable]
 	}
-	next := Format(text, t.punctuation)
+	next := Format(text, t.punctuation, t.replacements...)
 	if next == t.composed {
 		return nil
 	}

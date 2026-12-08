@@ -29,10 +29,19 @@ import (
 
 const (
 	settingsStyle   = wsCaption | wsSysMenu | wsMinimizeBox | wsClipChildren
-	settingsW       = 780 // Client width in 96-DPI DIPs.
+	settingsW       = 760 // Client width in 96-DPI DIPs.
+	settingsFixedH  = 510 // Compact fixed client height in 96-DPI DIPs (navigable pages).
 	maxFieldEditLen = 8192
 
+	tabRecognition = 0
+	tabInput       = 1
+	tabReplace     = 2
+	tabGeneral     = 3
+	tabCount       = 4
+
 	idTestEdit      = 200
+	idReplaceFrom   = 201
+	idReplaceTo     = 202
 	idFieldEditBase = 300
 
 	ctrlNone             = -1
@@ -43,9 +52,13 @@ const (
 	ctrlCfgLoc           = 104
 	ctrlCfgDir           = 105
 	ctrlRefreshProviders = 106
+	ctrlTabBase          = 200
+	ctrlReplaceAdd       = 210
+	ctrlReplaceDelBase   = 1000
 )
 
 type settingsRow struct {
+	tab         int
 	shown       []config.Choice
 	selected    int
 	box         rectF // Control hit rectangle in DIPs.
@@ -57,6 +70,7 @@ type settingsRow struct {
 }
 
 type cardGroup struct {
+	tab    int
 	title  string
 	titleY float32
 	rect   rectF
@@ -65,17 +79,19 @@ type cardGroup struct {
 }
 
 type settingsState struct {
-	hwnd   uintptr
-	dpi    int
-	mica   bool
-	canvas *canvas
-	height float32
+	hwnd      uintptr
+	dpi       int
+	mica      bool
+	canvas    *canvas
+	height    float32
+	activeTab int
 
 	providers []provider.Info
 	form      []field
 	rows      []settingsRow
 	cards     []cardGroup
 
+	navRects        [tabCount]rectF
 	provRefreshRect rectF
 	cfgRowRect      rectF
 	cfgLocRect      rectF
@@ -92,6 +108,18 @@ type settingsState struct {
 	testBoxRect     rectF
 	footerY         float32
 	aboutRect       rectF
+
+	replaceAddCardR rectF
+	replaceFromRect rectF
+	replaceToRect   rectF
+	replaceAddBtnR  rectF
+	replaceListR    rectF
+	replaceScroll   int
+	replaceFromWnd  uintptr
+	replaceToWnd    uintptr
+	replaceFromFoc  bool
+	replaceToFoc    bool
+	replaceDelRects []rectF
 
 	hover     int
 	pressed   int
@@ -176,22 +204,127 @@ func layoutTestEdit() {
 	scale := func(v float32) uintptr { return uintptr(int32(math.Round(float64(v) * float64(settings.dpi) / 96))) }
 	moveWindow.Call(settings.testEditWnd, scale(inner.L), scale(inner.T), scale(inner.width()), scale(inner.height()), 1)
 	const lineH = 18
-	for i := range settings.rows {
-		wnd := settings.rows[i].editWnd
+	placeSingleLine := func(wnd uintptr, b rectF) {
 		if wnd == 0 {
-			continue
+			return
 		}
 		if settings.testEditFont != 0 {
 			sendMessage.Call(wnd, wmSetFont, settings.testEditFont, 1)
 		}
-		b := settings.rows[i].box
-		// Vertically centre the single-line EDIT inside the 30-DIP rounded box.
 		top := b.T + (b.height()-lineH)/2
 		moveWindow.Call(wnd, scale(b.L+6), scale(top), scale(b.width()-12), scale(lineH), 1)
 	}
+	placeSingleLine(settings.replaceFromWnd, settings.replaceFromRect)
+	placeSingleLine(settings.replaceToWnd, settings.replaceToRect)
+	for i := range settings.rows {
+		placeSingleLine(settings.rows[i].editWnd, settings.rows[i].box)
+	}
+	syncPageControls()
 	if oldFont != 0 && oldFont != settings.testEditFont {
 		deleteObject.Call(oldFont)
 	}
+}
+
+func showChild(wnd uintptr, show bool) {
+	if wnd == 0 {
+		return
+	}
+	cmd := uintptr(swHide)
+	if show {
+		cmd = 5 // SW_SHOW
+	}
+	showWindow.Call(wnd, cmd)
+}
+
+func syncPageControls() {
+	showChild(settings.testEditWnd, settings.activeTab == tabRecognition)
+	showChild(settings.replaceFromWnd, settings.activeTab == tabReplace)
+	showChild(settings.replaceToWnd, settings.activeTab == tabReplace)
+	for i := range settings.rows {
+		if settings.rows[i].editWnd != 0 {
+			showChild(settings.rows[i].editWnd, settings.rows[i].tab == settings.activeTab)
+		}
+	}
+}
+
+func switchSettingsTab(tab int) {
+	if tab < 0 || tab >= tabCount || tab == settings.activeTab {
+		return
+	}
+	flushAllFieldEdits()
+	closePopup()
+	cancelRecording()
+	settings.activeTab = tab
+	settings.hover = ctrlNone
+	settings.pressed = ctrlNone
+	computeSettingsLayout()
+	layoutTestEdit()
+	invalidateRect.Call(settings.hwnd, 0, 0)
+	redrawVisibleEdits()
+}
+
+func redrawVisibleEdits() {
+	if !visible(settings.hwnd) {
+		return
+	}
+	if settings.activeTab == tabRecognition && settings.testEditWnd != 0 {
+		redrawWindow.Call(settings.testEditWnd, 0, 0, 0x1|0x4|0x100|0x400)
+	}
+	if settings.activeTab == tabReplace {
+		if settings.replaceFromWnd != 0 {
+			redrawWindow.Call(settings.replaceFromWnd, 0, 0, 0x1|0x4|0x100)
+		}
+		if settings.replaceToWnd != 0 {
+			redrawWindow.Call(settings.replaceToWnd, 0, 0, 0x1|0x4|0x100)
+		}
+	}
+	for i := range settings.rows {
+		if settings.rows[i].editWnd != 0 && settings.rows[i].tab == settings.activeTab {
+			redrawWindow.Call(settings.rows[i].editWnd, 0, 0, 0x1|0x4|0x100)
+		}
+	}
+}
+
+func addReplaceRule() {
+	from := readEditText(settings.replaceFromWnd)
+	if from == "" {
+		return
+	}
+	to := readEditText(settings.replaceToWnd)
+	prev := app.cfg
+	next := make([]config.ReplaceRule, len(app.cfg.Replacements))
+	copy(next, app.cfg.Replacements)
+	updated := false
+	for i := range next {
+		if next[i].From == from {
+			next[i].To = to
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		next = append(next, config.ReplaceRule{From: from, To: to})
+	}
+	app.cfg.Replacements = next
+	setWindowText.Call(settings.replaceFromWnd, uintptr(unsafe.Pointer(str(""))))
+	setWindowText.Call(settings.replaceToWnd, uintptr(unsafe.Pointer(str(""))))
+	commitConfig(prev)
+	computeSettingsLayout()
+	invalidateRect.Call(settings.hwnd, 0, 0)
+}
+
+func deleteReplaceRule(idx int) {
+	if idx < 0 || idx >= len(app.cfg.Replacements) {
+		return
+	}
+	prev := app.cfg
+	next := make([]config.ReplaceRule, 0, len(app.cfg.Replacements)-1)
+	next = append(next, app.cfg.Replacements[:idx]...)
+	next = append(next, app.cfg.Replacements[idx+1:]...)
+	app.cfg.Replacements = next
+	commitConfig(prev)
+	computeSettingsLayout()
+	invalidateRect.Call(settings.hwnd, 0, 0)
 }
 
 func syncFieldEditText(i int, force bool) {
@@ -314,6 +447,9 @@ func isFieldEditWnd(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
 	}
+	if hwnd == settings.replaceFromWnd || hwnd == settings.replaceToWnd {
+		return true
+	}
 	for i := range settings.rows {
 		if settings.rows[i].editWnd == hwnd {
 			return true
@@ -355,13 +491,7 @@ func rebuildSettingsForm() {
 	layoutTestEdit()
 	sizeSettingsWindow()
 	invalidateRect.Call(settings.hwnd, 0, 0)
-	if visible(settings.hwnd) {
-		for i := range settings.rows {
-			if settings.rows[i].editWnd != 0 {
-				redrawWindow.Call(settings.rows[i].editWnd, 0, 0, 0x1|0x4|0x100)
-			}
-		}
-	}
+	redrawVisibleEdits()
 }
 
 func providersEqual(a, b []provider.Info) bool {
@@ -418,6 +548,17 @@ func createSettings() {
 	settings.testEditWnd, _, _ = createWindow.Call(wsExLayered, uintptr(unsafe.Pointer(str("EDIT"))), 0, wsChild|wsVisible|wsVScroll|0x4|0x40|0x1000, // ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN
 		0, 0, 0, 0, settings.hwnd, idTestEdit, app.instance, 0)
 	setLayeredAttr.Call(settings.testEditWnd, 0, 255, 2) // LWA_ALPHA = 255 (fully opaque)
+	createReplaceEdit := func(id uintptr, placeholder string) uintptr {
+		wnd, _, _ := createWindow.Call(wsExLayered, uintptr(unsafe.Pointer(str("EDIT"))), 0, wsChild|0x80, // ES_AUTOHSCROLL
+			0, 0, 0, 0, settings.hwnd, id, app.instance, 0)
+		if wnd != 0 {
+			setLayeredAttr.Call(wnd, 0, 255, 2)
+			sendMessage.Call(wnd, 0x1501, 1, uintptr(unsafe.Pointer(str(placeholder)))) // EM_SETCUEBANNER
+		}
+		return wnd
+	}
+	settings.replaceFromWnd = createReplaceEdit(idReplaceFrom, "原关键字（如 抠图太普）")
+	settings.replaceToWnd = createReplaceEdit(idReplaceTo, "替换为（如 KotoType，留空即删除）")
 	updateTestEditTheme()
 	buildFormRows()
 	refreshTip()
@@ -463,16 +604,9 @@ func showSettings() {
 	}
 	showWindow.Call(settings.hwnd, 1) // SW_SHOWNORMAL
 	setForeground.Call(settings.hwnd)
+	syncPageControls()
 	invalidateRect.Call(settings.hwnd, 0, 0)
-	if settings.testEditWnd != 0 {
-		// Paint both client and non-client (scrollbar) areas synchronously to avoid a black first frame.
-		redrawWindow.Call(settings.testEditWnd, 0, 0, 0x1|0x4|0x100|0x400) // RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_FRAME
-	}
-	for i := range settings.rows {
-		if settings.rows[i].editWnd != 0 {
-			redrawWindow.Call(settings.rows[i].editWnd, 0, 0, 0x1|0x4|0x100)
-		}
-	}
+	redrawVisibleEdits()
 }
 
 // fill updates field i's choice list and active selection.
@@ -571,6 +705,9 @@ func commitConfig(prev config.Config) {
 		if visible(bar.hwnd) {
 			invalidateRect.Call(bar.hwnd, 0, 0)
 		}
+	}
+	if app.cfg.ListeningSound != prev.ListeningSound {
+		previewListeningSound(app.cfg.ListeningSound)
 	}
 	saveConfig()
 	if app.cfg.Hotkey != prev.Hotkey {
@@ -777,7 +914,7 @@ func openConfigLocationPopup() {
 			dst, _ := config.PathFor(target)
 			msg := "目标位置已存在配置文件：\n\n" + dst + "\n\n是否用当前配置覆盖它？"
 			ans, _, _ := messageBox.Call(settings.hwnd, uintptr(unsafe.Pointer(str(msg))), uintptr(unsafe.Pointer(str("移动配置文件"))), 0x4|0x20) // MB_YESNO | MB_ICONQUESTION
-			if ans != 6 {                                                                                                                        // IDYES
+			if ans != 6 {                                                                                                                    // IDYES
 				return
 			}
 			err = config.Move(target, app.cfg, true)
@@ -851,6 +988,12 @@ func activateControl(id int) {
 		default:
 			openFieldPopup(id)
 		}
+	case id >= ctrlTabBase && id < ctrlTabBase+tabCount:
+		switchSettingsTab(id - ctrlTabBase)
+	case id == ctrlReplaceAdd:
+		addReplaceRule()
+	case id >= ctrlReplaceDelBase:
+		deleteReplaceRule(id - ctrlReplaceDelBase)
 	case id == ctrlRefreshProviders:
 		reloadProvidersAsync()
 	case id == ctrlCfgLoc:
@@ -895,6 +1038,18 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 				invalidateRect.Call(hwnd, 0, 0)
 			case 0x0200: // EN_KILLFOCUS
 				settings.testEditFocused = false
+				invalidateRect.Call(hwnd, 0, 0)
+			}
+			return 0
+		}
+		if id == idReplaceFrom || id == idReplaceTo {
+			focused := code == 0x0100
+			if code == 0x0100 || code == 0x0200 {
+				if id == idReplaceFrom {
+					settings.replaceFromFoc = focused
+				} else {
+					settings.replaceToFoc = focused
+				}
 				invalidateRect.Call(hwnd, 0, 0)
 			}
 			return 0
@@ -976,6 +1131,16 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 			popupScrollWheel(wParam)
 			return 0
 		}
+		if settings.activeTab == tabReplace {
+			delta := int(int16(wParam >> 16))
+			if delta > 0 {
+				settings.replaceScroll--
+			} else if delta < 0 {
+				settings.replaceScroll++
+			}
+			computeSettingsLayout()
+			invalidateRect.Call(hwnd, 0, 0)
+		}
 		return 0
 	case wmKeyDown:
 		if visible(popup.hwnd) && popupHandleKey(wParam) {
@@ -999,6 +1164,7 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		cancelRecording()
 		closePopup()
 		stopTest()
+		stopListeningSound()
 		showWindow.Call(hwnd, swHide)
 		settings.canvas.release()
 		trimIdleMemory()

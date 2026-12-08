@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/KotoType/KotoType/internal/config"
 )
 
 func TestFormat(t *testing.T) {
@@ -28,6 +30,21 @@ func TestFormat(t *testing.T) {
 		if got := Format(c.text, c.punctuation); got != c.want {
 			t.Errorf("Format(%q, %q) = %q, want %q", c.text, c.punctuation, got, c.want)
 		}
+	}
+}
+
+func TestApplyReplacements(t *testing.T) {
+	rules := []config.ReplaceRule{
+		{From: "", To: "ignored"},
+		{From: "人工智能", To: "AI"},
+		{From: "人工", To: "手工"},
+		{From: "克劳德", To: "Claude"},
+		{From: "口头禅", To: ""},
+	}
+	got := Format("人工智能和人工，还有克劳德口头禅。", PunctuationNoFinal, rules...)
+	want := "AI和手工，还有Claude"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
 

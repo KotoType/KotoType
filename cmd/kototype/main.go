@@ -113,7 +113,7 @@ func main() {
 					onLevel(audio.Level(pcm))
 					return send(pcm)
 				}, ready)
-			}, func(text string, _ int) { onText(session.Format(text, cfg.Punctuation)) }, func() {})
+			}, func(text string, _ int) { onText(session.Format(text, cfg.Punctuation, cfg.Replacements...)) }, func() {})
 		},
 		ShowSettings: slices.Contains(os.Args[1:], "--settings"),
 	})

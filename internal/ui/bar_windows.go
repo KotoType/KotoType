@@ -170,6 +170,7 @@ func hideBar() {
 	killTimer.Call(bar.hwnd, pulseTimer)
 	bar.pulseStart = time.Time{}
 	bar.smoothLevel = 0
+	stopListeningSound()
 	bar.owner = 0
 	showWindow.Call(bar.hwnd, swHide)
 	bar.canvas.release()
@@ -347,11 +348,14 @@ func applyState(s session.State) {
 		// Caret wrapped onto a new line: follow it vertically so the bar never covers typed text.
 		placeBar(s)
 	}
-	if was != session.Idle && s.Phase == session.Idle && app.cfg.SoundEnabled() {
-		play(stopSound)
+	if was != session.Idle && s.Phase == session.Idle {
+		stopListeningSound()
+		if app.cfg.SoundEnabled() {
+			play(stopSound)
+		}
 	}
 	if s.Text != "" {
-		bar.text = session.Format(s.Text, app.cfg.Punctuation)
+		bar.text = session.Format(s.Text, app.cfg.Punctuation, app.cfg.Replacements...)
 	}
 	bar.state = s
 	if bar.closed {
@@ -363,10 +367,12 @@ func applyState(s session.State) {
 		bar.pulseStart = time.Now()
 		bar.smoothLevel = 0
 		setTimer.Call(bar.hwnd, pulseTimer, pulseInterval, 0)
+		startListeningSound(app.cfg.ListeningSound, app.cfg.SoundEnabled())
 	} else if s.Phase != session.Listening && was == session.Listening {
 		killTimer.Call(bar.hwnd, pulseTimer)
 		bar.pulseStart = time.Time{}
 		bar.smoothLevel = 0
+		stopListeningSound()
 	}
 	if s.Phase == session.Idle {
 		delay := app.cfg.HideDelayMs()
