@@ -14,6 +14,7 @@ type fieldKind uint8
 const (
 	fieldSelect fieldKind = iota
 	fieldToggle
+	fieldSlider
 	fieldNumber
 	fieldText
 	fieldPassword
@@ -33,8 +34,11 @@ type field struct {
 	kind        fieldKind // Explicit control kind (select, toggle, number, text, password, hotkey).
 	rebuilds    bool      // Changing this field rebuilds the dynamic form rows.
 	label       string
-	unit        string // Trailing hint for number fields.
-	fallback    string // Default display value for number fields when stored empty.
+	unit        string // Trailing hint for number/slider fields.
+	fallback    string // Default display value for number/slider fields when stored empty.
+	minVal      float64
+	maxVal      float64
+	step        float64
 	placeholder string // Cue banner hint for text/password fields.
 	onValue     string // Value persisted when a fieldToggle is on.
 	offValue    string // Value persisted when a fieldToggle is off.
@@ -229,12 +233,12 @@ func settingsFields(devices func() ([]audio.Device, error), providers []provider
 	if cfg.ListeningSound != "" {
 		fields = append(fields,
 			field{
-				label: "提示音音量", kind: fieldNumber, unit: "%（1–100）", fallback: "25",
+				label: "提示音音量", kind: fieldSlider, minVal: 1, maxVal: 100, step: 1, unit: "%", fallback: "25",
 				get: func(c *config.Config) string { return c.ListeningVolume },
 				set: func(c *config.Config, v string) { c.ListeningVolume = v },
 			},
 			field{
-				label: "提示音间隔", kind: fieldNumber, unit: "秒（0.2–10）", fallback: "1",
+				label: "提示音间隔", kind: fieldSlider, minVal: 0.2, maxVal: 5, step: 0.1, unit: " 秒", fallback: "1",
 				get: func(c *config.Config) string { return c.ListeningInterval },
 				set: func(c *config.Config, v string) { c.ListeningInterval = v },
 			},

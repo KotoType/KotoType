@@ -288,6 +288,30 @@ func drawToggle(c *canvas, r rectF, on, hovered, pressed bool) {
 	}
 }
 
+func drawSlider(c *canvas, r rectF, ratio float32, label string, hovered, dragging bool) {
+	track := sliderTrackRect(r)
+	cy := (track.T + track.B) / 2
+	bar := rectF{track.L, cy - 2, track.R, cy + 2}
+	c.fill(bar, 2, th.controlBorder)
+	thumbX := track.L + track.width()*max(0, min(ratio, 1))
+	if thumbX > track.L {
+		c.fill(rectF{track.L, cy - 2, thumbX, cy + 2}, 2, th.accent)
+	}
+	// Fluent thumb: outer ring + accent core that expands on hover and shrinks on press.
+	const outerR = float32(9)
+	thumbBox := rectF{thumbX - outerR, cy - outerR, thumbX + outerR, cy + outerR}
+	c.fill(thumbBox, outerR, th.flyout)
+	c.stroke(thumbBox.inset(0.5), outerR-0.5, 1, th.controlBorder)
+	innerR := float32(5)
+	if dragging {
+		innerR = 4.2
+	} else if hovered {
+		innerR = 6
+	}
+	c.circle(thumbX, cy, innerR, th.accent)
+	c.text(label, rectF{track.R + 12, r.T, r.R, r.B}, textFont{size: 13, align: 1, middle: true}, th.subtle)
+}
+
 func paintSettings() {
 	c := settings.canvas
 	if !c.begin() {
@@ -386,6 +410,14 @@ func paintSettings() {
 				}
 			case fieldToggle:
 				drawToggle(c, r.box, f.get(&app.cfg) == f.onValue, hovered, pressed)
+			case fieldSlider:
+				v := sliderValue(f)
+				ratio := float32(0)
+				if f.maxVal > f.minVal {
+					ratio = float32((v - f.minVal) / (f.maxVal - f.minVal))
+				}
+				lbl := formatSliderValue(f, v) + f.unit
+				drawSlider(c, r.box, ratio, lbl, hovered, settings.draggingSlider == i)
 			case fieldHotkey:
 				if settings.recording == i {
 					c.fill(r.box, 4, th.accent.alpha(0.10))

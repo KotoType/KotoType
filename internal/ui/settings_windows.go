@@ -121,9 +121,11 @@ type settingsState struct {
 	replaceToFoc    bool
 	replaceDelRects []rectF
 
-	hover     int
-	pressed   int
-	recording int // Index of the hotkey field waiting for a key combination, or -1.
+	hover          int
+	pressed        int
+	recording      int // Index of the hotkey field waiting for a key combination, or -1.
+	draggingSlider int // Index of the slider currently being dragged, or -1.
+	sliderPrevCfg  config.Config
 
 	tipState      tip.Status
 	tipBusy       bool
@@ -151,10 +153,11 @@ type settingsState struct {
 
 var (
 	settings = settingsState{
-		hover:      ctrlNone,
-		pressed:    ctrlNone,
-		recording:  -1,
-		testStatus: testHint,
+		hover:          ctrlNone,
+		pressed:        ctrlNone,
+		recording:      -1,
+		draggingSlider: -1,
+		testStatus:     testHint,
 	}
 
 	// Written by background goroutines, read on the UI thread after a post.
@@ -245,6 +248,65 @@ func syncPageControls() {
 			showChild(settings.rows[i].editWnd, settings.rows[i].tab == settings.activeTab)
 		}
 	}
+}
+
+func sliderTrackRect(b rectF) rectF {
+	const valueW, pad = float32(54), float32(9)
+	return rectF{b.L + pad, b.T, b.R - valueW - pad, b.B}
+}
+
+func sliderValue(f field) float64 {
+	s := strings.TrimSpace(f.get(&app.cfg))
+	if s == "" {
+		s = f.fallback
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		v, _ = strconv.ParseFloat(f.fallback, 64)
+	}
+	return max(f.minVal, min(v, f.maxVal))
+}
+
+func formatSliderValue(f field, v float64) string {
+	if f.step >= 1 {
+		return strconv.Itoa(int(math.Round(v)))
+	}
+	return strconv.FormatFloat(v, 'f', 1, 64)
+}
+
+func updateSliderFromX(i int, xPx int32) {
+	if i < 0 || i >= len(settings.form) || settings.form[i].kind != fieldSlider {
+		return
+	}
+	f := settings.form[i]
+	track := sliderTrackRect(settings.rows[i].box)
+	if track.width() <= 0 {
+		return
+	}
+	x := settings.canvas.pixels(xPx)
+	ratio := float64((x - track.L) / track.width())
+	ratio = max(0, min(ratio, 1))
+	v := f.minVal + ratio*(f.maxVal-f.minVal)
+	if f.step > 0 {
+		v = math.Round(v/f.step) * f.step
+	}
+	v = max(f.minVal, min(v, f.maxVal))
+	next := formatSliderValue(f, v)
+	if next != f.get(&app.cfg) {
+		f.set(&app.cfg, next)
+		invalidateRect.Call(settings.hwnd, 0, 0)
+	}
+}
+
+func finishSliderDrag(release bool) {
+	if settings.draggingSlider < 0 {
+		return
+	}
+	settings.draggingSlider = -1
+	if release {
+		releaseCapture.Call()
+	}
+	commitConfig(settings.sliderPrevCfg)
 }
 
 func switchSettingsTab(tab int) {
@@ -1090,6 +1152,10 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		invalidateRect.Call(hwnd, 0, 0)
 		return 0
 	case wmMouseMove:
+		if settings.draggingSlider >= 0 {
+			updateSliderFromX(settings.draggingSlider, loword(lParam))
+			return 0
+		}
 		if hit := settingsHit(loword(lParam), hiword(lParam)); hit != settings.hover {
 			settings.hover = hit
 			invalidateRect.Call(hwnd, 0, 0)
@@ -1097,6 +1163,9 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmMouseLeave:
+		if settings.draggingSlider >= 0 {
+			return 0
+		}
 		if settings.hover != ctrlNone || settings.pressed != ctrlNone {
 			settings.hover = ctrlNone
 			settings.pressed = ctrlNone
@@ -1116,10 +1185,25 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		if settings.recording >= 0 && hit != settings.recording {
 			cancelRecording()
 		}
+		if hit >= 0 && hit < len(settings.form) && settings.form[hit].kind == fieldSlider {
+			settings.draggingSlider = hit
+			settings.sliderPrevCfg = app.cfg
+			settings.pressed = hit
+			setCapture.Call(hwnd)
+			updateSliderFromX(hit, loword(lParam))
+			invalidateRect.Call(hwnd, 0, 0)
+			return 0
+		}
 		settings.pressed = hit
 		invalidateRect.Call(hwnd, 0, 0)
 		return 0
 	case wmLButtonUp:
+		if settings.draggingSlider >= 0 {
+			settings.pressed = ctrlNone
+			finishSliderDrag(true)
+			invalidateRect.Call(hwnd, 0, 0)
+			return 0
+		}
 		hit := settingsHit(loword(lParam), hiword(lParam))
 		pressed := settings.pressed
 		settings.pressed = ctrlNone
@@ -1127,6 +1211,9 @@ func settingsProc(hwnd, message, wParam, lParam uintptr) uintptr {
 		if hit != ctrlNone && hit == pressed {
 			activateControl(hit)
 		}
+		return 0
+	case wmCaptureChanged:
+		finishSliderDrag(false)
 		return 0
 	case wmMouseWheel:
 		if visible(popup.hwnd) {
