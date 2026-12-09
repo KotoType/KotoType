@@ -49,27 +49,37 @@ const (
 
 // ApplyReplacements replaces configured keywords in a single non-recursive pass,
 // preferring longer matches first so shorter rules never split longer ones.
+// Exact literal rules run before homophonic pinyin rules.
 func ApplyReplacements(text string, rules []config.ReplaceRule) string {
 	if text == "" || len(rules) == 0 {
 		return text
 	}
-	valid := make([]config.ReplaceRule, 0, len(rules))
+	var literal []config.ReplaceRule
+	hasPinyin := false
 	for _, r := range rules {
-		if r.From != "" {
-			valid = append(valid, r)
+		if r.From == "" {
+			continue
+		}
+		if r.Pinyin {
+			hasPinyin = true
+		} else {
+			literal = append(literal, r)
 		}
 	}
-	if len(valid) == 0 {
-		return text
+	if len(literal) > 0 {
+		sort.SliceStable(literal, func(i, j int) bool {
+			return len(literal[i].From) > len(literal[j].From)
+		})
+		pairs := make([]string, 0, len(literal)*2)
+		for _, r := range literal {
+			pairs = append(pairs, r.From, r.To)
+		}
+		text = strings.NewReplacer(pairs...).Replace(text)
 	}
-	sort.SliceStable(valid, func(i, j int) bool {
-		return len(valid[i].From) > len(valid[j].From)
-	})
-	pairs := make([]string, 0, len(valid)*2)
-	for _, r := range valid {
-		pairs = append(pairs, r.From, r.To)
+	if hasPinyin {
+		text = applyPinyinReplacements(text, rules)
 	}
-	return strings.NewReplacer(pairs...).Replace(text)
+	return text
 }
 
 // Format applies the punctuation setting and optional keyword replacement rules

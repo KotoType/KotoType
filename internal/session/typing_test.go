@@ -48,6 +48,30 @@ func TestApplyReplacements(t *testing.T) {
 	}
 }
 
+func TestApplyReplacementsPinyin(t *testing.T) {
+	rules := []config.ReplaceRule{
+		{From: "sidimu", To: "Steam", Pinyin: true},
+		{From: "克劳德", To: "Claude", Pinyin: true},
+		{From: "gei te ha bu", To: "GitHub", Pinyin: true},
+		{From: "先", To: "XIAN", Pinyin: true},
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"打开斯蒂姆玩游戏", "打开Steam玩游戏"},
+		{"斯迪姆和司地木都是它", "Steam和Steam都是它"}, // includes polyphone 地 (di/de)
+		{"我用可老德写代码", "我用Claude写代码"},
+		{"提交到给特哈布上", "提交到GitHub上"},
+		// Syllable boundary safety: 西安 (xi an) must NOT match 先 (xian).
+		{"我去西安旅游", "我去西安旅游"},
+	} {
+		if got := ApplyReplacements(tc.in, rules); got != tc.want {
+			t.Errorf("ApplyReplacements(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 // field is an editable text field that tracks every composition update.
 type field struct {
 	text    string

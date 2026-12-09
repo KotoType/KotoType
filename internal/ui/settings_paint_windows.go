@@ -141,11 +141,12 @@ func computeSettingsLayout() {
 	// Tab 2 (关键字替换): add-rule bar on top, scrollable rule list below.
 	addCardTop := contentTop + titleH + titleGap
 	settings.replaceAddCardR = rectF{contentL, addCardTop, contentR, addCardTop + 54}
-	const addBtnW, arrowW, pad = float32(72), float32(28), float32(12)
-	inputW := (contentW - pad*2 - addBtnW - 8 - arrowW) / 2
+	const addBtnW, pyBtnW, arrowW, pad, gap = float32(64), float32(54), float32(24), float32(12), float32(6)
+	inputW := (contentW - pad*2 - addBtnW - pyBtnW - gap*2 - arrowW) / 2
 	inY1, inY2 := addCardTop+12, addCardTop+42
 	settings.replaceFromRect = rectF{contentL + pad, inY1, contentL + pad + inputW, inY2}
 	settings.replaceToRect = rectF{settings.replaceFromRect.R + arrowW, inY1, settings.replaceFromRect.R + arrowW + inputW, inY2}
+	settings.replacePyBtnR = rectF{contentR - pad - addBtnW - gap - pyBtnW, inY1, contentR - pad - addBtnW - gap, inY2}
 	settings.replaceAddBtnR = rectF{contentR - pad - addBtnW, inY1, contentR - pad, inY2}
 
 	listTop := settings.replaceAddCardR.B + cardGap + titleH + titleGap
@@ -154,9 +155,11 @@ func computeSettingsLayout() {
 	maxScroll := max(0, len(app.cfg.Replacements)-vis)
 	settings.replaceScroll = max(0, min(settings.replaceScroll, maxScroll))
 	settings.replaceDelRects = settings.replaceDelRects[:0]
+	settings.replacePyRects = settings.replacePyRects[:0]
 	for i := 0; i < vis && settings.replaceScroll+i < len(app.cfg.Replacements); i++ {
 		ry := settings.replaceListR.T + float32(i)*replaceRowH
 		settings.replaceDelRects = append(settings.replaceDelRects, rectF{contentR - 42, ry + 5, contentR - 14, ry + replaceRowH - 5})
+		settings.replacePyRects = append(settings.replacePyRects, rectF{contentR - 94, ry + 7, contentR - 48, ry + replaceRowH - 7})
 	}
 
 	// Tab 3 (常规与服务): TSF text service card below the general card.
@@ -200,6 +203,14 @@ func settingsHit(xPx, yPx int32) int {
 	case tabReplace:
 		if settings.replaceAddBtnR.contains(x, y) {
 			return ctrlReplaceAdd
+		}
+		if settings.replacePyBtnR.contains(x, y) {
+			return ctrlReplacePinyin
+		}
+		for i, r := range settings.replacePyRects {
+			if r.contains(x, y) {
+				return ctrlReplacePyBase + settings.replaceScroll + i
+			}
 		}
 		for i, r := range settings.replaceDelRects {
 			if r.contains(x, y) {
@@ -526,18 +537,19 @@ func paintSettings() {
 		drawEditFrame(settings.replaceFromRect, settings.replaceFromFoc)
 		c.text("→", rectF{settings.replaceFromRect.R, settings.replaceFromRect.T, settings.replaceToRect.L, settings.replaceFromRect.B}, textFont{size: 14, align: 2, middle: true}, th.subtle)
 		drawEditFrame(settings.replaceToRect, settings.replaceToFoc)
+		drawButton(c, settings.replacePyBtnR, "拼音", "", settings.replaceAddPinyin, true, settings.hover == ctrlReplacePinyin, settings.pressed == ctrlReplacePinyin)
 		drawButton(c, settings.replaceAddBtnR, "添加", "", true, true, settings.hover == ctrlReplaceAdd, settings.pressed == ctrlReplaceAdd)
 
-		listTitle := fmt.Sprintf("已添加规则（%d 条，长词优先匹配）", len(app.cfg.Replacements))
+		listTitle := fmt.Sprintf("已添加规则（%d 条，点击右侧标签可切换精确/拼音匹配）", len(app.cfg.Replacements))
 		c.text(listTitle, rectF{settings.replaceListR.L + 2, settings.replaceListR.T - 24, settings.replaceListR.R, settings.replaceListR.T - 4}, sectionFont, th.text)
 		c.fill(settings.replaceListR, 8, th.card)
 		c.stroke(settings.replaceListR.inset(0.5), 7.5, 1, th.border)
 
 		if len(app.cfg.Replacements) == 0 {
-			c.text("暂无替换规则。在上方输入关键字并点击「添加」即可生效。", settings.replaceListR.inset(16), textFont{size: 13, align: 2, middle: true}, th.subtle)
+			c.text("暂无替换规则。输入汉字或拼音（开启「拼音」可匹配同音字），点击「添加」即可生效。", settings.replaceListR.inset(16), textFont{size: 13, align: 2, middle: true}, th.subtle)
 		} else {
 			vis := replaceVisibleCount()
-			colMid := settings.replaceListR.L + (settings.replaceListR.width()-56)/2
+			colMid := settings.replaceListR.L + (settings.replaceListR.width()-104)/2
 			for i := 0; i < vis && settings.replaceScroll+i < len(app.cfg.Replacements); i++ {
 				idx := settings.replaceScroll + i
 				rule := app.cfg.Replacements[idx]
@@ -551,7 +563,27 @@ func paintSettings() {
 				if toText == "" {
 					toText, toCol = "（删除）", th.subtle
 				}
-				c.text(toText, rectF{colMid + 14, ry, settings.replaceListR.R - 48, ry + replaceRowH}, textFont{size: 13.5, middle: true}, toCol)
+				c.text(toText, rectF{colMid + 14, ry, settings.replaceListR.R - 100, ry + replaceRowH}, textFont{size: 13.5, middle: true}, toCol)
+				if i < len(settings.replacePyRects) {
+					pyCtrl := ctrlReplacePyBase + idx
+					pr := settings.replacePyRects[i]
+					pyLbl, bg, fg, border := "精确", th.control.alpha(th.control.A*0.5), th.subtle, th.border
+					if rule.Pinyin {
+						pyLbl, bg, fg, border = "拼音", th.accent.alpha(0.14), th.accent, th.accent.alpha(0.45)
+					}
+					if settings.hover == pyCtrl {
+						if settings.pressed == pyCtrl {
+							bg = th.itemPressed
+						} else if rule.Pinyin {
+							bg = th.accent.alpha(0.22)
+						} else {
+							bg = th.itemHover
+						}
+					}
+					c.fill(pr, 4, bg)
+					c.stroke(pr.inset(0.5), 3.5, 1, border)
+					c.text(pyLbl, pr, textFont{size: 11.5, align: 2, middle: true}, fg)
+				}
 				if i < len(settings.replaceDelRects) {
 					delCtrl := ctrlReplaceDelBase + idx
 					drawButton(c, settings.replaceDelRects[i], "", "\ue74d", false, true, settings.hover == delCtrl, settings.pressed == delCtrl)

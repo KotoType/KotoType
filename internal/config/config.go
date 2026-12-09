@@ -20,10 +20,13 @@ import (
 // is the default configuration and old files keep working as settings grow.
 type Choice struct{ Value, Name string }
 
-// ReplaceRule replaces exact occurrences of From with To in recognized text.
+// ReplaceRule replaces occurrences of From with To in recognized text.
+// When Pinyin is true, From is matched homophonically by Mandarin pinyin
+// syllables (accepting either Chinese characters or ASCII pinyin).
 type ReplaceRule struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From   string `json:"from"`
+	To     string `json:"to"`
+	Pinyin bool   `json:"pinyin,omitempty"`
 }
 
 const (

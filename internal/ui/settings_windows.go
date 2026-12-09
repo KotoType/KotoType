@@ -54,7 +54,9 @@ const (
 	ctrlRefreshProviders = 106
 	ctrlTabBase          = 200
 	ctrlReplaceAdd       = 210
+	ctrlReplacePinyin    = 211
 	ctrlReplaceDelBase   = 1000
+	ctrlReplacePyBase    = 2000
 )
 
 type settingsRow struct {
@@ -109,17 +111,20 @@ type settingsState struct {
 	footerY         float32
 	aboutRect       rectF
 
-	replaceAddCardR rectF
-	replaceFromRect rectF
-	replaceToRect   rectF
-	replaceAddBtnR  rectF
-	replaceListR    rectF
-	replaceScroll   int
-	replaceFromWnd  uintptr
-	replaceToWnd    uintptr
-	replaceFromFoc  bool
-	replaceToFoc    bool
-	replaceDelRects []rectF
+	replaceAddCardR  rectF
+	replaceFromRect  rectF
+	replaceToRect    rectF
+	replacePyBtnR    rectF
+	replaceAddBtnR   rectF
+	replaceListR     rectF
+	replaceScroll    int
+	replaceAddPinyin bool
+	replaceFromWnd   uintptr
+	replaceToWnd     uintptr
+	replaceFromFoc   bool
+	replaceToFoc     bool
+	replaceDelRects  []rectF
+	replacePyRects   []rectF
 
 	hover          int
 	pressed        int
@@ -358,20 +363,33 @@ func addReplaceRule() {
 	copy(next, app.cfg.Replacements)
 	updated := false
 	for i := range next {
-		if next[i].From == from {
+		if next[i].From == from && next[i].Pinyin == settings.replaceAddPinyin {
 			next[i].To = to
 			updated = true
 			break
 		}
 	}
 	if !updated {
-		next = append(next, config.ReplaceRule{From: from, To: to})
+		next = append(next, config.ReplaceRule{From: from, To: to, Pinyin: settings.replaceAddPinyin})
 	}
 	app.cfg.Replacements = next
 	setWindowText.Call(settings.replaceFromWnd, uintptr(unsafe.Pointer(str(""))))
 	setWindowText.Call(settings.replaceToWnd, uintptr(unsafe.Pointer(str(""))))
 	commitConfig(prev)
 	computeSettingsLayout()
+	invalidateRect.Call(settings.hwnd, 0, 0)
+}
+
+func toggleReplaceRulePinyin(idx int) {
+	if idx < 0 || idx >= len(app.cfg.Replacements) {
+		return
+	}
+	prev := app.cfg
+	next := make([]config.ReplaceRule, len(app.cfg.Replacements))
+	copy(next, app.cfg.Replacements)
+	next[idx].Pinyin = !next[idx].Pinyin
+	app.cfg.Replacements = next
+	commitConfig(prev)
 	invalidateRect.Call(settings.hwnd, 0, 0)
 }
 
@@ -619,8 +637,8 @@ func createSettings() {
 		}
 		return wnd
 	}
-	settings.replaceFromWnd = createReplaceEdit(idReplaceFrom, "原关键字（如 抠图太普）")
-	settings.replaceToWnd = createReplaceEdit(idReplaceTo, "替换为（如 KotoType，留空即删除）")
+	settings.replaceFromWnd = createReplaceEdit(idReplaceFrom, "原词或拼音（如 斯蒂姆 / sidimu）")
+	settings.replaceToWnd = createReplaceEdit(idReplaceTo, "替换为（如 Steam，留空即删除）")
 	updateTestEditTheme()
 	buildFormRows()
 	refreshTip()
@@ -1056,6 +1074,11 @@ func activateControl(id int) {
 		switchSettingsTab(id - ctrlTabBase)
 	case id == ctrlReplaceAdd:
 		addReplaceRule()
+	case id == ctrlReplacePinyin:
+		settings.replaceAddPinyin = !settings.replaceAddPinyin
+		invalidateRect.Call(settings.hwnd, 0, 0)
+	case id >= ctrlReplacePyBase:
+		toggleReplaceRulePinyin(id - ctrlReplacePyBase)
 	case id >= ctrlReplaceDelBase:
 		deleteReplaceRule(id - ctrlReplaceDelBase)
 	case id == ctrlRefreshProviders:
