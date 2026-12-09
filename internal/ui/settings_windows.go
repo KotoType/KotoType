@@ -380,6 +380,28 @@ func addReplaceRule() {
 	invalidateRect.Call(settings.hwnd, 0, 0)
 }
 
+func openReplaceModePopup() {
+	items := []popupItem{{label: "精确"}, {label: "拼音"}}
+	selected := 0
+	if settings.replaceAddPinyin {
+		selected = 1
+	}
+	b := settings.replacePyBtnR
+	scale := func(v float32) int32 { return int32(math.Round(float64(v) * float64(settings.dpi) / 96)) }
+	tl := point{X: scale(b.L), Y: scale(b.T)}
+	br := point{X: scale(b.R), Y: scale(b.B)}
+	clientToScreen.Call(settings.hwnd, uintptr(unsafe.Pointer(&tl)))
+	clientToScreen.Call(settings.hwnd, uintptr(unsafe.Pointer(&br)))
+	anchor := windows.Rect{Left: tl.X, Top: tl.Y, Right: br.X, Bottom: br.Y}
+	showPopup(settings.hwnd, anchor, b.width(), settings.dpi, items, selected, ctrlReplacePinyin, func(sel int) {
+		if sel == 0 || sel == 1 {
+			settings.replaceAddPinyin = sel == 1
+			invalidateRect.Call(settings.hwnd, 0, 0)
+		}
+	})
+	invalidateRect.Call(settings.hwnd, 0, 0)
+}
+
 func toggleReplaceRulePinyin(idx int) {
 	if idx < 0 || idx >= len(app.cfg.Replacements) {
 		return
@@ -1075,8 +1097,7 @@ func activateControl(id int) {
 	case id == ctrlReplaceAdd:
 		addReplaceRule()
 	case id == ctrlReplacePinyin:
-		settings.replaceAddPinyin = !settings.replaceAddPinyin
-		invalidateRect.Call(settings.hwnd, 0, 0)
+		openReplaceModePopup()
 	case id >= ctrlReplacePyBase:
 		toggleReplaceRulePinyin(id - ctrlReplacePyBase)
 	case id >= ctrlReplaceDelBase:

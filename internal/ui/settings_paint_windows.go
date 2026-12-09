@@ -141,7 +141,7 @@ func computeSettingsLayout() {
 	// Tab 2 (关键字替换): add-rule bar on top, scrollable rule list below.
 	addCardTop := contentTop + titleH + titleGap
 	settings.replaceAddCardR = rectF{contentL, addCardTop, contentR, addCardTop + 54}
-	const addBtnW, pyBtnW, arrowW, pad, gap = float32(64), float32(54), float32(24), float32(12), float32(6)
+	const addBtnW, pyBtnW, arrowW, pad, gap = float32(60), float32(68), float32(22), float32(12), float32(6)
 	inputW := (contentW - pad*2 - addBtnW - pyBtnW - gap*2 - arrowW) / 2
 	inY1, inY2 := addCardTop+12, addCardTop+42
 	settings.replaceFromRect = rectF{contentL + pad, inY1, contentL + pad + inputW, inY2}
@@ -537,7 +537,27 @@ func paintSettings() {
 		drawEditFrame(settings.replaceFromRect, settings.replaceFromFoc)
 		c.text("→", rectF{settings.replaceFromRect.R, settings.replaceFromRect.T, settings.replaceToRect.L, settings.replaceFromRect.B}, textFont{size: 14, align: 2, middle: true}, th.subtle)
 		drawEditFrame(settings.replaceToRect, settings.replaceToFoc)
-		drawButton(c, settings.replacePyBtnR, "拼音", "", settings.replaceAddPinyin, true, settings.hover == ctrlReplacePinyin, settings.pressed == ctrlReplacePinyin)
+		{
+			pr := settings.replacePyBtnR
+			open := visible(popup.hwnd) && popup.tag == ctrlReplacePinyin
+			fill, border := th.control, th.controlBorder
+			switch {
+			case open:
+				fill, border = th.hover, th.accent
+			case settings.pressed == ctrlReplacePinyin && settings.hover == ctrlReplacePinyin:
+				fill, border = th.pressed, th.controlHoverBorder
+			case settings.hover == ctrlReplacePinyin:
+				fill, border = th.hover, th.controlHoverBorder
+			}
+			c.fill(pr, 4, fill)
+			c.stroke(pr.inset(0.5), 3.5, 1, border)
+			modeLbl := "精确"
+			if settings.replaceAddPinyin {
+				modeLbl = "拼音"
+			}
+			c.text(modeLbl, rectF{pr.L + 10, pr.T, pr.R - 22, pr.B}, textFont{size: 13, middle: true}, th.text)
+			c.text("\ue70d", rectF{pr.R - 22, pr.T, pr.R - 4, pr.B}, textFont{size: 10, icon: true, align: 2, middle: true}, th.subtle)
+		}
 		drawButton(c, settings.replaceAddBtnR, "添加", "", true, true, settings.hover == ctrlReplaceAdd, settings.pressed == ctrlReplaceAdd)
 
 		listTitle := fmt.Sprintf("已添加规则（%d 条，点击右侧标签可切换精确/拼音匹配）", len(app.cfg.Replacements))
